@@ -1,6 +1,6 @@
 // Pilot — 국내주식 모의투자 자동매매 연구실
 // 전략 엔진은 서버 봇과 같은 파일(supabase/functions/kis-bot/strategies.js)을 써요.
-import { STRATS, backtest, defaults } from "./supabase/functions/kis-bot/strategies.js?v=2";
+import { STRATS, GROUPS, backtest, defaults } from "./supabase/functions/kis-bot/strategies.js?v=3";
 
 const $ = s => document.querySelector(s);
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -83,7 +83,7 @@ function stockPicker(id, cur) {
 function paramInputs(sid, P, pre) {
   return STRATS[sid].params.map(p => `<label class="fld"><span>${esc(p.label)}</span><input type="number" inputmode="decimal" data-param="${pre}" data-k="${p.k}" value="${P[p.k] ?? p.def}" min="${p.min}" max="${p.max}" step="${p.step}"></label>`).join("");
 }
-const stratSelect = (cur, attr) => `<div class="strats">${Object.entries(STRATS).map(([k, s]) => `<button ${attr}="${k}" aria-pressed="${cur === k}"><b>${s.icon}</b>${esc(s.name)}<small>${s.when === "intraday" ? "장중" : "종가"}</small></button>`).join("")}</div>`;
+const stratSelect = (cur, attr) => GROUPS.map(([g, gl]) => `<p class="sgroup">${esc(gl)}</p><div class="strats">${Object.entries(STRATS).filter(([, s]) => s.group === g).map(([k, s]) => `<button ${attr}="${k}" aria-pressed="${cur === k}"><b>${s.icon}</b>${esc(s.name)}<small>${s.when === "intraday" ? "장중" : "종가"}</small></button>`).join("")}</div>`).join("");
 const paramText = (sid, P) => (STRATS[sid]?.params || []).map(p => `${p.label.split(/[(:]/)[0].trim()} ${P?.[p.k] ?? p.def}`).join(" · ");
 
 // ---------- 화면 ----------
@@ -188,7 +188,7 @@ function rulesHtml() {
       <h3>전략</h3>${stratSelect(n.strategy, "data-rule-strat")}<p class="desc">${esc(STRATS[n.strategy].desc)}</p>
       <div class="grid2">${paramInputs(n.strategy, n.params, "rule")}</div>
       <div class="btns"><button class="btn primary" data-act="rule-save">저장</button><button class="btn ghost" data-act="rule-cancel">취소</button></div></div>`;
-  h += `<div class="card"><h2>전략 설명</h2>${Object.values(STRATS).map(s => `<div class="sdesc"><b>${s.icon} ${esc(s.name)}</b> <span class="tag">${s.when === "intraday" ? "장중" : "종가"}</span><p>${esc(s.desc)}</p></div>`).join("")}</div>`;
+  h += `<div class="card"><h2>전략 설명 <small>${Object.keys(STRATS).length}개</small></h2>${GROUPS.map(([g, gl]) => `<h3>${esc(gl)}</h3>${Object.values(STRATS).filter(s => s.group === g).map(s => `<div class="sdesc"><b>${s.icon} ${esc(s.name)}</b> <span class="tag">${s.when === "intraday" ? "장중" : "종가"}</span><p>${esc(s.desc)}</p></div>`).join("")}`).join("")}</div>`;
   return h;
 }
 
@@ -269,11 +269,11 @@ function btHtml() {
       <label class="fld"><span>손절 % (0 = 안 씀)</span><input type="number" inputmode="decimal" id="bt-sl" value="${B.sl}" min="0" max="50" step="0.5"></label>
       <label class="fld"><span>익절 % (0 = 안 씀)</span><input type="number" inputmode="decimal" id="bt-tp" value="${B.tp}" min="0" max="200" step="0.5"></label></div>
     <h3>기간</h3><div class="seg">${[["1y", "1년"], ["2y", "2년"], ["3y", "3년"], ["5y", "5년"], ["10y", "10년"]].map(([k, l]) => `<button data-bt-range="${k}" aria-pressed="${B.range === k}">${l}</button>`).join("")}</div>
-    <div class="btns"><button class="btn primary" data-act="bt-run">${S.busy.bt ? "계산 중…" : "돌려 보기"}</button><button class="btn" data-act="bt-cmp">전략 5개 비교</button></div></div>`;
+    <div class="btns"><button class="btn primary" data-act="bt-run">${S.busy.bt ? "계산 중…" : "돌려 보기"}</button><button class="btn" data-act="bt-cmp">전략 ${Object.keys(STRATS).length}개 모두 비교</button></div></div>`;
   if (S.btCmp) h += `<div class="card"><h2>전략 비교 <small>${esc(B.name)} · 기본값 · 손절 ${B.sl}%</small></h2><table class="cmp"><thead><tr><th>전략</th><th>수익</th><th>최대 낙폭</th><th>거래</th><th>승률</th></tr></thead><tbody>
       ${S.btCmp.rows.map(r => `<tr data-bt-strat="${r.id}"><td>${STRATS[r.id].icon} ${esc(STRATS[r.id].name)}</td><td class="${sign(r.ret)}">${pct(r.ret)}</td><td class="dn">${pct(r.mdd)}</td><td>${r.n}</td><td>${(r.win * 100).toFixed(0)}%</td></tr>`).join("")}
       <tr class="bh"><td>그냥 들고 있기</td><td class="${sign(S.btCmp.bh)}">${pct(S.btCmp.bh)}</td><td class="dn">${pct(S.btCmp.bhMdd)}</td><td>1</td><td>-</td></tr></tbody></table>
-      <p class="muted">줄을 누르면 그 전략으로 바꿔요.</p></div>`;
+      <p class="muted">줄을 누르면 그 전략으로 바꿔요. 맨 위가 늘 좋은 건 아니에요. 낙폭과 거래 수도 같이 보고, 거래가 몇 번 안 되는 결과는 우연일 수 있어요.</p></div>`;
   if (R) {
     h += `<div class="card"><h2>결과 <small>${esc(B.name)} · ${R.from} ~ ${R.to}</small></h2>
       <div class="stats">

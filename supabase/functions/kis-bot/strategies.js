@@ -29,7 +29,7 @@ const won = x => Math.round(x).toLocaleString("ko-KR");
 
 export const STRATS = {
   vb: {
-    name: "변동성 돌파", when: "intraday", icon: "⚡",
+    name: "변동성 돌파", when: "intraday", icon: "⚡", group: "break",
     desc: "오늘 가격이 '시가 + 전날 변동폭 × k'를 넘으면 사고, 다음 날 아침 시가에 팔아요. 하루짜리 단타 규칙이에요.",
     params: [
       { k: "k", label: "돌파 계수 k", def: 0.5, min: 0.1, max: 1, step: 0.05 },
@@ -47,7 +47,7 @@ export const STRATS = {
     },
   },
   ma: {
-    name: "이동평균 골든크로스", when: "close", icon: "✕",
+    name: "이동평균 골든크로스", when: "close", icon: "✕", group: "trend",
     desc: "짧은 평균선이 긴 평균선을 위로 뚫으면 사고(골든크로스), 아래로 뚫으면 팔아요(데드크로스).",
     params: [
       { k: "s", label: "짧은 평균 (일)", def: 5, min: 2, max: 60, step: 1 },
@@ -64,7 +64,7 @@ export const STRATS = {
     },
   },
   rsi: {
-    name: "RSI 역추세", when: "close", icon: "↺",
+    name: "RSI 역추세", when: "close", icon: "↺", group: "revert",
     desc: "많이 떨어져 RSI가 낮으면 사고, 많이 올라 RSI가 높으면 팔아요. 오르내림을 반복하는 종목에 맞아요.",
     params: [
       { k: "n", label: "기간 (일)", def: 14, min: 2, max: 60, step: 1 },
@@ -80,7 +80,7 @@ export const STRATS = {
     },
   },
   bb: {
-    name: "볼린저 밴드 반등", when: "close", icon: "≋",
+    name: "볼린저 밴드 반등", when: "close", icon: "≋", group: "revert",
     desc: "가격이 볼린저 밴드 아래 선 밑으로 떨어지면 사고, 가운데 선(평균)까지 돌아오면 팔아요.",
     params: [
       { k: "n", label: "기간 (일)", def: 20, min: 5, max: 60, step: 1 },
@@ -97,7 +97,7 @@ export const STRATS = {
     },
   },
   dc: {
-    name: "신고가 돌파", when: "close", icon: "▲",
+    name: "신고가 돌파", when: "close", icon: "▲", group: "break",
     desc: "최근 N일 최고가를 넘으면 사고(추세 따라가기), 최근 M일 최저가 아래로 내려가면 팔아요.",
     params: [
       { k: "n", label: "사는 기준: 최근 N일 최고가", def: 20, min: 5, max: 120, step: 1 },
@@ -112,6 +112,274 @@ export const STRATS = {
     },
   },
 };
+
+// ---------- 지표 배열 (같은 봉 배열에서는 한 번만 계산) ----------
+const MEMO = new WeakMap();
+function memo(bars, key, fn) { let m = MEMO.get(bars); if (!m) { m = new Map(); MEMO.set(bars, m); } if (!m.has(key)) m.set(key, fn()); return m.get(key); }
+export const ema = (bars, n, f = "c") => memo(bars, `ema${n}${f}`, () => { const k = 2 / (n + 1), e = []; bars.forEach((b, i) => e.push(i ? b[f] * k + e[i - 1] * (1 - k) : b[f])); return e; });
+const emaOf = (arr, n) => { const k = 2 / (n + 1), e = []; arr.forEach((v, i) => e.push(i ? v * k + e[i - 1] * (1 - k) : v)); return e; };
+export const macd = (bars, f, sl, sg) => memo(bars, `macd${f}/${sl}/${sg}`, () => { const a = ema(bars, f), b = ema(bars, sl), m = a.map((x, i) => x - b[i]); return { m, s: emaOf(m, sg) }; });
+export const atr = (bars, n) => memo(bars, `atr${n}`, () => { const out = []; let a = 0; bars.forEach((b, i) => { const tr = i ? Math.max(b.h - b.l, Math.abs(b.h - bars[i - 1].c), Math.abs(b.l - bars[i - 1].c)) : b.h - b.l; a = i < n ? (a * i + tr) / (i + 1) : (a * (n - 1) + tr) / n; out.push(a); }); return out; });
+export const stochK = (bars, n) => memo(bars, `stk${n}`, () => bars.map((b, i) => { if (i < n - 1) return null; const h = hiN(bars, i - n + 1, i, "h"), l = loN(bars, i - n + 1, i, "l"); return h > l ? (b.c - l) / (h - l) * 100 : 50; }));
+const stochD = (bars, n, d) => memo(bars, `std${n}/${d}`, () => { const K = stochK(bars, n); return K.map((_, i) => { if (i < n + d - 2) return null; let s = 0; for (let k = i - d + 1; k <= i; k++) s += K[k]; return s / d; }); });
+
+Object.assign(STRATS, {
+  // ── 추세 따라가기 ──
+  ma1: {
+    name: "평균선 위에서만 보유", when: "close", icon: "∿", group: "trend",
+    desc: "종가가 N일 평균선 위로 올라서면 사고, 아래로 내려가면 팔아요. 큰 하락을 피하는 가장 단순한 추세 규칙이에요.",
+    params: [{ k: "n", label: "평균 기간 (일)", def: 60, min: 5, max: 250, step: 1 }],
+    need: P => num(P.n, 60) + 1,
+    decide(bars, i, pos, P) {
+      const n = num(P.n, 60), m0 = sma(bars, i, n), m1 = sma(bars, i - 1, n); if (m0 === null || m1 === null) return null;
+      const c0 = bars[i].c, c1 = bars[i - 1].c;
+      if (!pos && c1 <= m1 && c0 > m0) return { act: "buy", price: c0, why: `${n}일 평균 ${won(m0)} 위로` };
+      if (pos && c0 < m0) return { act: "sell", price: c0, why: `${n}일 평균 ${won(m0)} 아래로` };
+      return null;
+    },
+  },
+  align: {
+    name: "평균선 정배열", when: "close", icon: "≡", group: "trend",
+    desc: "짧은·중간·긴 평균선이 위에서부터 차례로 놓이는 '정배열'이 처음 생기면 사고, 짧은 선이 중간 선 아래로 내려가면 팔아요.",
+    params: [
+      { k: "a", label: "짧은 평균 (일)", def: 5, min: 2, max: 30, step: 1 },
+      { k: "b", label: "중간 평균 (일)", def: 20, min: 5, max: 60, step: 1 },
+      { k: "c", label: "긴 평균 (일)", def: 60, min: 20, max: 250, step: 1 },
+    ],
+    need: P => num(P.c, 60) + 1,
+    decide(bars, i, pos, P) {
+      const a = num(P.a, 5), b = num(P.b, 20), c = num(P.c, 60);
+      const A0 = sma(bars, i, a), B0 = sma(bars, i, b), C0 = sma(bars, i, c), A1 = sma(bars, i - 1, a), B1 = sma(bars, i - 1, b), C1 = sma(bars, i - 1, c);
+      if ([A0, B0, C0, A1, B1, C1].includes(null)) return null;
+      const now = A0 > B0 && B0 > C0, before = A1 > B1 && B1 > C1;
+      if (!pos && now && !before) return { act: "buy", price: bars[i].c, why: `${a}>${b}>${c}일선 정배열 시작` };
+      if (pos && A0 < B0) return { act: "sell", price: bars[i].c, why: `${a}일선이 ${b}일선 아래로` };
+      return null;
+    },
+  },
+  macd: {
+    name: "MACD 교차", when: "close", icon: "⫽", group: "trend",
+    desc: "MACD선(빠른·느린 지수평균의 차이)이 시그널선을 위로 뚫으면 사고, 아래로 뚫으면 팔아요.",
+    params: [
+      { k: "f", label: "빠른 평균 (일)", def: 12, min: 3, max: 30, step: 1 },
+      { k: "s", label: "느린 평균 (일)", def: 26, min: 10, max: 60, step: 1 },
+      { k: "g", label: "시그널 (일)", def: 9, min: 3, max: 20, step: 1 },
+    ],
+    need: P => num(P.s, 26) + num(P.g, 9),
+    decide(bars, i, pos, P) {
+      const { m, s } = macd(bars, num(P.f, 12), num(P.s, 26), num(P.g, 9));
+      if (!pos && m[i - 1] <= s[i - 1] && m[i] > s[i]) return { act: "buy", price: bars[i].c, why: `MACD가 시그널 위로 (${m[i].toFixed(0)})` };
+      if (pos && m[i - 1] >= s[i - 1] && m[i] < s[i]) return { act: "sell", price: bars[i].c, why: `MACD가 시그널 아래로` };
+      return null;
+    },
+  },
+  mom: {
+    name: "모멘텀", when: "close", icon: "➚", group: "trend",
+    desc: "최근 N일 동안 일정 % 넘게 올랐으면 사고(오르는 건 더 오른다), N일 수익률이 0 아래로 내려가면 팔아요.",
+    params: [
+      { k: "n", label: "기간 (일)", def: 60, min: 10, max: 250, step: 1 },
+      { k: "th", label: "사는 기준 수익률 %", def: 10, min: 0, max: 100, step: 1 },
+    ],
+    need: P => num(P.n, 60) + 1,
+    decide(bars, i, pos, P) {
+      const n = num(P.n, 60), th = num(P.th, 10) / 100, r0 = bars[i].c / bars[i - n].c - 1, r1 = bars[i - 1].c / bars[i - 1 - n]?.c - 1;
+      if (!pos && r0 > th && !(r1 > th)) return { act: "buy", price: bars[i].c, why: `${n}일 수익률 ${(r0 * 100).toFixed(1)}%` };
+      if (pos && r0 < 0) return { act: "sell", price: bars[i].c, why: `${n}일 수익률 ${(r0 * 100).toFixed(1)}%로 꺾임` };
+      return null;
+    },
+  },
+  // ── 돌파 ──
+  high52: {
+    name: "52주 신고가 근처", when: "close", icon: "⛰", group: "break",
+    desc: "1년(250일) 최고가에 바짝 붙으면 사고, N일 평균선 아래로 내려가면 팔아요. 강한 종목만 따라가요.",
+    params: [
+      { k: "near", label: "최고가와의 거리 % 이내", def: 2, min: 0, max: 10, step: 0.5 },
+      { k: "n", label: "파는 기준 평균 (일)", def: 50, min: 10, max: 120, step: 1 },
+    ],
+    need: () => 251,
+    decide(bars, i, pos, P) {
+      const near = num(P.near, 2) / 100, n = num(P.n, 50), c = bars[i].c;
+      const h = hiN(bars, i - 250, i - 1, "h"), hp = hiN(bars, i - 251, i - 2, "h");
+      if (!pos && c >= h * (1 - near) && bars[i - 1].c < hp * (1 - near)) return { act: "buy", price: c, why: `1년 최고가 ${won(h)}에 ${((1 - c / h) * 100).toFixed(1)}% 차이` };
+      const m = sma(bars, i, n);
+      if (pos && m !== null && c < m) return { act: "sell", price: c, why: `${n}일 평균 ${won(m)} 아래로` };
+      return null;
+    },
+  },
+  bbbrk: {
+    name: "볼린저 상단 돌파", when: "close", icon: "⇡", group: "break",
+    desc: "가격이 볼린저 밴드 위 선을 뚫고 올라가면 사고(힘이 세다고 봄), 가운데 선 아래로 내려오면 팔아요.",
+    params: [
+      { k: "n", label: "기간 (일)", def: 20, min: 5, max: 60, step: 1 },
+      { k: "k", label: "밴드 폭 (표준편차 배)", def: 2, min: 1, max: 3, step: 0.1 },
+    ],
+    need: P => num(P.n, 20) + 1,
+    decide(bars, i, pos, P) {
+      const n = num(P.n, 20), k = num(P.k, 2), m = sma(bars, i, n), sd = stdev(bars, i, n), m1 = sma(bars, i - 1, n), sd1 = stdev(bars, i - 1, n);
+      if (m === null || m1 === null) return null;
+      const c = bars[i].c, up = m + k * sd;
+      if (!pos && c > up && bars[i - 1].c <= m1 + k * sd1) return { act: "buy", price: c, why: `위 밴드 ${won(up)} 돌파` };
+      if (pos && c < m) return { act: "sell", price: c, why: `가운데 선 ${won(m)} 아래로` };
+      return null;
+    },
+  },
+  kelt: {
+    name: "ATR 채널 돌파", when: "close", icon: "⇈", group: "break",
+    desc: "평균선 + 평균 변동폭(ATR)×k 위로 올라가면 사고, 평균선 아래로 내려가면 팔아요. 변동성이 큰 종목은 기준도 넓어져요.",
+    params: [
+      { k: "n", label: "평균·ATR 기간 (일)", def: 20, min: 5, max: 60, step: 1 },
+      { k: "k", label: "ATR 배수", def: 2, min: 0.5, max: 4, step: 0.1 },
+    ],
+    need: P => num(P.n, 20) + 1,
+    decide(bars, i, pos, P) {
+      const n = num(P.n, 20), k = num(P.k, 2), m = ema(bars, n), A = atr(bars, n), c = bars[i].c;
+      const up = m[i] + k * A[i], up1 = m[i - 1] + k * A[i - 1];
+      if (!pos && c > up && bars[i - 1].c <= up1) return { act: "buy", price: c, why: `채널 위 ${won(up)} 돌파` };
+      if (pos && c < m[i]) return { act: "sell", price: c, why: `${n}일 평균 ${won(m[i])} 아래로` };
+      return null;
+    },
+  },
+  vol: {
+    name: "거래량 급증 양봉", when: "close", icon: "▮", group: "break",
+    desc: "거래량이 평소의 k배 넘게 터지면서 크게 오른 날 사고, N일 평균선 아래로 내려가면 팔아요.",
+    params: [
+      { k: "k", label: "거래량 배수 (20일 평균 대비)", def: 2.5, min: 1.2, max: 10, step: 0.1 },
+      { k: "up", label: "그날 상승률 % 이상", def: 3, min: 0, max: 20, step: 0.5 },
+      { k: "n", label: "파는 기준 평균 (일)", def: 10, min: 3, max: 60, step: 1 },
+    ],
+    need: P => Math.max(21, num(P.n, 10) + 1),
+    decide(bars, i, pos, P) {
+      const b = bars[i], v20 = sma(bars, i - 1, 20, "v"), chg = b.c / bars[i - 1].c - 1, n = num(P.n, 10);
+      if (!pos && v20 && b.v > v20 * num(P.k, 2.5) && chg >= num(P.up, 3) / 100 && b.c > b.o) return { act: "buy", price: b.c, why: `거래량 ${(b.v / v20).toFixed(1)}배 · ${(chg * 100).toFixed(1)}% 상승` };
+      const m = sma(bars, i, n);
+      if (pos && m !== null && b.c < m) return { act: "sell", price: b.c, why: `${n}일 평균 ${won(m)} 아래로` };
+      return null;
+    },
+  },
+  // ── 되돌림 (떨어지면 사기) ──
+  stoch: {
+    name: "스토캐스틱", when: "close", icon: "∽", group: "revert",
+    desc: "최근 N일 범위에서 가격 위치(%K)가 바닥권(20 아래)에서 %D를 위로 뚫으면 사고, 천장권(80 위)에서 아래로 뚫으면 팔아요.",
+    params: [
+      { k: "n", label: "기간 (일)", def: 14, min: 5, max: 40, step: 1 },
+      { k: "d", label: "%D 평균 (일)", def: 3, min: 2, max: 10, step: 1 },
+      { k: "lo", label: "바닥권 기준", def: 20, min: 5, max: 40, step: 1 },
+      { k: "hi", label: "천장권 기준", def: 80, min: 60, max: 95, step: 1 },
+    ],
+    need: P => num(P.n, 14) + num(P.d, 3),
+    decide(bars, i, pos, P) {
+      const n = num(P.n, 14), d = num(P.d, 3), K = stochK(bars, n), D = stochD(bars, n, d);
+      if (D[i] == null || D[i - 1] == null) return null;
+      if (!pos && K[i - 1] <= D[i - 1] && K[i] > D[i] && D[i] < num(P.lo, 20)) return { act: "buy", price: bars[i].c, why: `바닥권 %K ${K[i].toFixed(0)}가 %D 위로` };
+      if (pos && K[i - 1] >= D[i - 1] && K[i] < D[i] && D[i] > num(P.hi, 80)) return { act: "sell", price: bars[i].c, why: `천장권 %K ${K[i].toFixed(0)}가 %D 아래로` };
+      return null;
+    },
+  },
+  env: {
+    name: "이격도 반등", when: "close", icon: "↕", group: "revert",
+    desc: "가격이 N일 평균보다 일정 % 넘게 떨어지면 사고, 평균선까지 돌아오면 팔아요.",
+    params: [
+      { k: "n", label: "평균 기간 (일)", def: 20, min: 5, max: 120, step: 1 },
+      { k: "gap", label: "평균보다 몇 % 아래면 사기", def: 8, min: 2, max: 30, step: 0.5 },
+    ],
+    need: P => num(P.n, 20),
+    decide(bars, i, pos, P) {
+      const n = num(P.n, 20), m = sma(bars, i, n); if (m === null) return null;
+      const c = bars[i].c, lo = m * (1 - num(P.gap, 8) / 100);
+      if (!pos && c < lo) return { act: "buy", price: c, why: `${n}일 평균보다 ${((1 - c / m) * 100).toFixed(1)}% 아래` };
+      if (pos && c >= m) return { act: "sell", price: c, why: `${n}일 평균 ${won(m)} 회복` };
+      return null;
+    },
+  },
+  rsi2: {
+    name: "단기 눌림 (RSI 2)", when: "close", icon: "↯", group: "revert",
+    desc: "긴 평균선 위(상승장)에 있는 종목이 2~3일 급하게 빠져 RSI(2)가 아주 낮아지면 사고, 짧은 평균선 위로 올라오면 팔아요.",
+    params: [
+      { k: "trend", label: "추세 기준 평균 (일)", def: 200, min: 50, max: 250, step: 10 },
+      { k: "lo", label: "RSI(2)가 이 값 아래면 사기", def: 10, min: 1, max: 30, step: 1 },
+      { k: "exit", label: "파는 기준 짧은 평균 (일)", def: 5, min: 2, max: 20, step: 1 },
+    ],
+    need: P => num(P.trend, 200) + 1,
+    decide(bars, i, pos, P) {
+      const c = bars[i].c, T = sma(bars, i, num(P.trend, 200)), r = rsi(bars, i, 2), x = sma(bars, i, num(P.exit, 5));
+      if (T === null || r === null) return null;
+      if (!pos && c > T && r < num(P.lo, 10)) return { act: "buy", price: c, why: `상승장 속 RSI(2) ${r.toFixed(0)}` };
+      if (pos && x !== null && c > x) return { act: "sell", price: c, why: `${num(P.exit, 5)}일 평균 ${won(x)} 위로` };
+      return null;
+    },
+  },
+  down: {
+    name: "연속 하락 후 반등", when: "close", icon: "⤴", group: "revert",
+    desc: "N일 연속으로 떨어진 뒤 양봉(시가보다 종가가 높음)이 나오면 사고, 정한 날수만큼 들고 있다가 팔아요.",
+    params: [
+      { k: "n", label: "연속 하락 일수", def: 3, min: 2, max: 7, step: 1 },
+      { k: "hold", label: "들고 있을 날 (거래일)", def: 5, min: 1, max: 30, step: 1 },
+    ],
+    need: P => num(P.n, 3) + 2,
+    decide(bars, i, pos, P) {
+      const n = num(P.n, 3), hold = num(P.hold, 5);
+      if (pos) return i - pos.i >= hold ? { act: "sell", price: bars[i].c, why: `${hold}거래일 보유 후 정리` } : null;
+      for (let k = i - n; k < i; k++) if (!(bars[k].c < bars[k - 1].c)) return null;
+      if (bars[i].c > bars[i].o) return { act: "buy", price: bars[i].c, why: `${n}일 연속 하락 뒤 양봉` };
+      return null;
+    },
+  },
+  // ── 조합 (두 조건 함께) ──
+  ma_vol: {
+    name: "골든크로스 + 거래량", when: "close", icon: "✕▮", group: "combo",
+    desc: "골든크로스가 나온 날 거래량도 평소보다 많을 때만 사요(가짜 신호 거르기). 데드크로스가 나면 팔아요.",
+    params: [
+      { k: "s", label: "짧은 평균 (일)", def: 5, min: 2, max: 60, step: 1 },
+      { k: "l", label: "긴 평균 (일)", def: 20, min: 5, max: 120, step: 1 },
+      { k: "k", label: "거래량 배수 (20일 평균 대비)", def: 1.5, min: 1, max: 5, step: 0.1 },
+    ],
+    need: P => Math.max(num(P.l, 20) + 1, 21),
+    decide(bars, i, pos, P) {
+      const d = STRATS.ma.decide(bars, i, pos, P); if (!d) return null;
+      if (d.act === "sell") return d;
+      const v20 = sma(bars, i - 1, 20, "v"), k = num(P.k, 1.5);
+      if (v20 && bars[i].v >= v20 * k) return { ...d, why: `${d.why} · 거래량 ${(bars[i].v / v20).toFixed(1)}배` };
+      return null;
+    },
+  },
+  macd_rsi: {
+    name: "MACD + RSI 과열 거르기", when: "close", icon: "⫽↺", group: "combo",
+    desc: "MACD가 시그널을 위로 뚫어도 RSI가 이미 높으면(과열) 사지 않아요. 팔 때는 MACD 하락 교차나 RSI 과열 중 먼저 오는 것.",
+    params: [
+      { k: "f", label: "빠른 평균 (일)", def: 12, min: 3, max: 30, step: 1 },
+      { k: "s", label: "느린 평균 (일)", def: 26, min: 10, max: 60, step: 1 },
+      { k: "g", label: "시그널 (일)", def: 9, min: 3, max: 20, step: 1 },
+      { k: "rmax", label: "살 때 RSI(14) 상한", def: 60, min: 40, max: 80, step: 1 },
+      { k: "rout", label: "팔 때 RSI(14) 과열", def: 75, min: 60, max: 95, step: 1 },
+    ],
+    need: P => num(P.s, 26) + num(P.g, 9),
+    decide(bars, i, pos, P) {
+      const r = rsi(bars, i, 14); if (r === null) return null;
+      if (pos && r > num(P.rout, 75)) return { act: "sell", price: bars[i].c, why: `RSI ${r.toFixed(0)} 과열` };
+      const d = STRATS.macd.decide(bars, i, pos, P); if (!d) return null;
+      if (d.act === "buy" && r > num(P.rmax, 60)) return null;
+      return d.act === "buy" ? { ...d, why: `${d.why} · RSI ${r.toFixed(0)}` } : d;
+    },
+  },
+  dc_trend: {
+    name: "신고가 돌파 + 추세 확인", when: "close", icon: "▲∿", group: "combo",
+    desc: "N일 최고가를 넘더라도 긴 평균선 위(상승장)일 때만 사요. 하락장 속 반짝 돌파를 걸러요. 팔기는 M일 최저가 이탈.",
+    params: [
+      { k: "n", label: "사는 기준: 최근 N일 최고가", def: 20, min: 5, max: 120, step: 1 },
+      { k: "m", label: "파는 기준: 최근 M일 최저가", def: 10, min: 3, max: 60, step: 1 },
+      { k: "t", label: "추세 기준 평균 (일)", def: 120, min: 20, max: 250, step: 10 },
+    ],
+    need: P => Math.max(num(P.n, 20), num(P.m, 10), num(P.t, 120)) + 1,
+    decide(bars, i, pos, P) {
+      const d = STRATS.dc.decide(bars, i, pos, P); if (!d) return null;
+      if (d.act === "sell") return d;
+      const T = sma(bars, i, num(P.t, 120));
+      return T !== null && bars[i].c > T ? { ...d, why: `${d.why} · ${num(P.t, 120)}일 평균 위` } : null;
+    },
+  },
+});
+
+export const GROUPS = [["trend", "추세 따라가기"], ["break", "돌파"], ["revert", "되돌림 (떨어지면 사기)"], ["combo", "조합 (두 조건 함께)"]];
 
 export const defaults = id => Object.fromEntries((STRATS[id]?.params || []).map(p => [p.k, p.def]));
 
@@ -192,6 +460,21 @@ export const GRID = {
   rsi: { n: [7, 14], lo: [25, 30, 35], hi: [65, 70, 75] },
   bb: { n: [15, 20, 30], k: [1.5, 2, 2.5] },
   dc: { n: [10, 20, 40], m: [5, 10, 20] },
+  ma1: { n: [20, 40, 60, 120, 200] },
+  align: { a: [3, 5, 10], b: [20, 30], c: [60, 120] },
+  macd: { f: [8, 12], s: [21, 26, 34], g: [5, 9] },
+  mom: { n: [20, 60, 120], th: [0, 5, 10, 20] },
+  high52: { near: [1, 2, 5], n: [20, 50, 100] },
+  bbbrk: { n: [15, 20, 30], k: [1.5, 2, 2.5] },
+  kelt: { n: [10, 20, 40], k: [1, 1.5, 2, 2.5] },
+  vol: { k: [1.5, 2, 3], up: [2, 3, 5], n: [5, 10, 20] },
+  stoch: { n: [9, 14, 21], lo: [20, 30], hi: [70, 80] },
+  env: { n: [10, 20, 60], gap: [5, 8, 12] },
+  rsi2: { trend: [100, 200], lo: [5, 10, 20], exit: [3, 5, 10] },
+  down: { n: [2, 3, 4], hold: [3, 5, 10] },
+  ma_vol: { s: [3, 5, 10], l: [20, 60], k: [1.2, 1.5, 2] },
+  macd_rsi: { rmax: [50, 60, 70], rout: [70, 75, 80] },
+  dc_trend: { n: [10, 20, 40], m: [5, 10, 20], t: [60, 120] },
 };
 function combos(g) {
   return Object.entries(g).reduce((acc, [k, vs]) => acc.flatMap(a => vs.map(v => ({ ...a, [k]: v }))), [{}]);
