@@ -80,3 +80,27 @@ grant select on public.pilot_orders, public.pilot_equity to authenticated;
 
 -- 이 프로젝트는 새 표에 service_role 권한이 자동으로 안 붙어요
 grant select, insert, update, delete on public.pilot_settings, public.pilot_rules, public.pilot_orders, public.pilot_equity, public.pilot_kv to service_role;
+
+-- ---------- AI 부서 (아침 회의 · 저녁 복기) ----------
+alter table public.pilot_settings add column if not exists ai_gate boolean not null default false;   -- AI 운용위원회가 '보류'한 종목은 매수 안 함
+
+create table if not exists public.pilot_ai (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  day date not null,
+  kind text not null,             -- morning | evening
+  at timestamptz not null default now(),
+  manual boolean not null default false,
+  depts jsonb not null default '[]'::jsonb,     -- 부서별 보고
+  verdicts jsonb not null default '[]'::jsonb,  -- 종목별 진행/보류
+  summary jsonb,                                -- 운용위원회 총평 / 복기 일지
+  tuning jsonb,                                 -- 전략 튜닝 결과
+  model text
+);
+create index if not exists pilot_ai_user on public.pilot_ai(user_id, day desc, at desc);
+alter table public.pilot_ai enable row level security;
+drop policy if exists "own ai read" on public.pilot_ai;
+create policy "own ai read" on public.pilot_ai for select to authenticated using (auth.uid() = user_id);
+revoke all on public.pilot_ai from anon;
+grant select on public.pilot_ai to authenticated;
+grant select, insert, update, delete on public.pilot_ai to service_role;

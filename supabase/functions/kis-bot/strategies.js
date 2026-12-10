@@ -169,3 +169,54 @@ export function backtest(id, P, bars, risk = {}, opt = {}) {
     curve, from: first.d, to: last.d,
   };
 }
+
+// ---------- 지표 요약 (AI 차트팀에 주는 숫자) ----------
+export function indicators(bars) {
+  const i = bars.length - 1, b = bars[i]; if (i < 21) return null;
+  const ret = n => i - n >= 0 ? b.c / bars[i - n].c - 1 : null;
+  let vs = 0; for (let k = i - 19; k <= i; k++) vs += (bars[k].c / bars[k - 1].c - 1) ** 2;
+  const hi = hiN(bars, Math.max(0, i - 59), i, "h"), lo = loN(bars, Math.max(0, i - 59), i, "l");
+  const v20 = sma(bars, i, 20, "v");
+  return {
+    date: b.d, close: b.c, chg1: ret(1), chg5: ret(5), chg20: ret(20), chg60: ret(60),
+    ma5: sma(bars, i, 5), ma20: sma(bars, i, 20), ma60: sma(bars, i, 60), rsi14: rsi(bars, i, 14),
+    vol20: Math.sqrt(vs / 20) * Math.sqrt(252), hi60: hi, lo60: lo, fromHi60: b.c / hi - 1, volRatio: v20 ? b.v / v20 : null,
+  };
+}
+
+// ---------- 전략 자동 튜닝 (자가학습) ----------
+// 과거의 앞 70%(학습)에서 가장 좋은 숫자를 고르고, 뒤 30%(검증)에서도 지금 숫자보다 나을 때만 제안해요.
+export const GRID = {
+  vb: { k: [0.3, 0.4, 0.5, 0.6, 0.7], ma: [0, 3, 5, 10] },
+  ma: { s: [3, 5, 10], l: [20, 30, 60] },
+  rsi: { n: [7, 14], lo: [25, 30, 35], hi: [65, 70, 75] },
+  bb: { n: [15, 20, 30], k: [1.5, 2, 2.5] },
+  dc: { n: [10, 20, 40], m: [5, 10, 20] },
+};
+function combos(g) {
+  return Object.entries(g).reduce((acc, [k, vs]) => acc.flatMap(a => vs.map(v => ({ ...a, [k]: v }))), [{}]);
+}
+// 점수: 수익을 내되 크게 빠지지 않는 쪽 (수익 + 최대 낙폭의 절반), 거래가 너무 적으면 감점
+const score = r => r.ret + r.mdd * 0.5 - (r.trades.length < 2 ? 0.05 : 0);
+export function optimize(id, cur, bars, risk = {}) {
+  const S = STRATS[id]; if (!S) return null;
+  const cut = Math.floor(bars.length * 0.7);
+  const warm = 130;   // 검증 구간도 지표를 계산할 수 있게 앞부분을 붙여요
+  const train = bars.slice(0, cut), test = bars.slice(Math.max(0, cut - warm));
+  if (train.length < 120 || bars.length - cut < 40) return null;
+  const testFrom = bars[cut].d;
+  const evalTest = P => { const r = backtest(id, P, test, risk); const k = r.curve.findIndex(c => c[0] >= testFrom); const base = k > 0 ? r.curve[k - 1][1] : r.curve[0]?.[1]; const end = r.end; let peak = base, mdd = 0; r.curve.slice(Math.max(0, k)).forEach(c => { peak = Math.max(peak, c[1]); mdd = Math.min(mdd, c[1] / peak - 1); }); return { ret: end / base - 1, mdd, trades: r.trades.filter(t => t.in >= testFrom) }; };
+  const P0 = { ...defaults(id), ...cur };
+  const all = combos(GRID[id] || {}).map(P => ({ P, r: backtest(id, P, train, risk) })).filter(x => !(id === "ma" && x.P.s >= x.P.l));
+  all.sort((a, b) => score(b.r) - score(a.r));
+  const best = all[0]; if (!best) return null;
+  const curTrain = backtest(id, P0, train, risk), curTest = evalTest(P0), bestTest = evalTest(best.P);
+  const same = Object.keys(best.P).every(k => +best.P[k] === +P0[k]);
+  const better = !same && score(best.r) > score(curTrain) && score(bestTest) > score(curTest) + 0.01;
+  return {
+    id, from: bars[0].d, cut: testFrom, to: bars[bars.length - 1].d, tried: all.length,
+    cur: { P: P0, train: { ret: curTrain.ret, mdd: curTrain.mdd, n: curTrain.trades.length }, test: { ret: curTest.ret, mdd: curTest.mdd, n: curTest.trades.length } },
+    best: { P: best.P, train: { ret: best.r.ret, mdd: best.r.mdd, n: best.r.trades.length }, test: { ret: bestTest.ret, mdd: bestTest.mdd, n: bestTest.trades.length } },
+    suggest: better,
+  };
+}

@@ -5,6 +5,7 @@
 // 배포: npx supabase@2 functions deploy kis-bot --project-ref qydxvhydponohecpkfks --use-api --no-verify-jwt
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import { decide, STRATS } from "./strategies.js";
+import { morning, evening, type Ctx } from "./ai.ts";
 
 const admin = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, { auth: { persistSession: false } });
 const CORS = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type", "Access-Control-Allow-Methods": "POST, OPTIONS" };
@@ -121,6 +122,21 @@ async function yahooDaily(code: string, range: string, mkt?: string): Promise<Ba
   return [...m.values()];
 }
 
+// 지수·환율 (^KS11, KRW=X 등) 6개월 일봉
+async function yahooIndex(sym: string): Promise<Bar[]> {
+  for (const host of ["query1", "query2"]) {
+    const r = await fetch(`https://${host}.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?range=6mo&interval=1d`, { headers: { "User-Agent": "Mozilla/5.0" } }).catch(() => null);
+    if (!r || !r.ok) continue;
+    const d: Any = (await r.json().catch(() => null))?.chart?.result?.[0]; if (!d) return [];
+    const q = d.indicators?.quote?.[0] || {}, t: number[] = d.timestamp || [];
+    const m = new Map<string, Bar>();
+    t.forEach((ts, i) => { const c = q.close?.[i]; if (c == null) return; m.set(seoul(new Date(ts * 1000)).day, { d: seoul(new Date(ts * 1000)).day, o: q.open?.[i] ?? c, h: q.high?.[i] ?? c, l: q.low?.[i] ?? c, c, v: q.volume?.[i] || 0 }); });
+    return [...m.values()];
+  }
+  return [];
+}
+const ctx = (): Ctx => ({ admin, configured, kisBalance, yahooDaily, yahooIndex, seoul });
+
 // ---------- 봇 ----------
 const won = (x: number) => Math.round(x).toLocaleString("ko-KR");
 async function runBot(dry: boolean) {
@@ -145,6 +161,12 @@ async function runBot(dry: boolean) {
   const done = new Set((today || []).filter((o: Any) => o.ok).map((o: Any) => `${o.code}:${o.side}`));
   const out: Any[] = [];
   const seen = new Set<string>();
+  // AI 운용위원회 '보류' (설정에서 켠 경우만, 오늘 아침 회의 기준)
+  const aiHold = new Map<string, string>();
+  if (set.ai_gate) {
+    const { data: am } = await admin.from("pilot_ai").select("verdicts").eq("user_id", owner).eq("day", now.day).eq("kind", "morning").order("at", { ascending: false }).limit(1).maybeSingle();
+    (am?.verdicts || []).forEach((v: Any) => { if (v.go === false) aiHold.set(v.code, v.reason || ""); });
+  }
   for (const r of (rules || [])) {
     if (seen.has(r.code)) { out.push({ code: r.code, name: r.name, note: "같은 종목 규칙이 여러 개면 첫 번째만 써요" }); continue; }
     seen.add(r.code);
@@ -169,6 +191,7 @@ async function runBot(dry: boolean) {
       row.act = d.act; row.why = d.why;
       if (d.act === "buy") {
         if (done.has(`${r.code}:buy`)) { out.push({ ...row, note: "오늘 이미 샀어요" }); continue; }
+        if (aiHold.has(r.code)) { out.push({ ...row, note: `AI 운용위원회 보류: ${aiHold.get(r.code)}` }); continue; }
         if (nHold >= set.max_positions) { out.push({ ...row, note: `보유 종목이 최대(${set.max_positions}개)예요` }); continue; }
         if (autoN >= set.max_orders) { out.push({ ...row, note: `오늘 자동 주문 한도(${set.max_orders}건)를 다 썼어요` }); continue; }
         const qty = Math.floor(set.budget / bars[i].c);
@@ -209,7 +232,23 @@ Deno.serve(async req => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
   const secret = Deno.env.get("PUSH_CRON_SECRET");
   if (secret && req.headers.get("x-cron-secret") === secret) {
-    try { return json(await runBot(false)); } catch (e) { console.error(e); return json({ error: String(e) }, 500); }
+    let cb: Any = {}; try { cb = await req.json(); } catch { /* 빈 몸 */ }
+    try {
+      // 시험: 예시 규칙으로 회의만 열고 저장하지 않아요 (비밀 헤더로만)
+      if (cb.job === "ai_test") {
+        const t = { rules: Array.isArray(cb.rules) ? cb.rules.slice(0, 5) : [], set: { budget: 1000000, max_positions: 5, max_orders: 10, stop_loss: 0.05, take_profit: 0 } };
+        return json(cb.kind === "evening" ? await evening(ctx(), "test", true, t) : await morning(ctx(), "test", true, t));
+      }
+      if (cb.job === "ai_am" || cb.job === "ai_pm") {
+        const owner: string | null = (await kvGet("owner"))?.id || null;
+        if (!owner) return json({ skipped: "주인 계정이 아직 없어요" });
+        const { count } = await admin.from("pilot_rules").select("id", { count: "exact", head: true }).eq("user_id", owner).eq("active", true);
+        if (!count) return json({ skipped: "켜 둔 규칙이 없어요" });
+        const r = cb.job === "ai_am" ? await morning(ctx(), owner, false) : await evening(ctx(), owner, false);
+        return json({ ok: true, id: r.id });
+      }
+      return json(await runBot(false));
+    } catch (e) { console.error(e); return json({ error: String(e) }, 500); }
   }
   let b: Any = {};
   try { b = await req.json(); } catch { /* 빈 몸 */ }
@@ -238,6 +277,12 @@ Deno.serve(async req => {
       try { return json({ ...base, balance: await kisBalance() }); } catch (e) { return json({ ...base, error: String((e as Error).message || e) }); }
     }
     if (owner !== user.id) return json({ error: "이 계정은 봇 주인이 아니에요" }, 403);
+    if (op === "ai") {
+      const kind = b.kind === "evening" ? "evening" : "morning";
+      const { count } = await admin.from("pilot_ai").select("id", { count: "exact", head: true }).eq("user_id", user.id).eq("day", seoul().day).eq("manual", true);
+      if ((count || 0) >= 8) return json({ error: "AI 회의는 하루 8번까지 직접 열 수 있어요" }, 429);
+      return json(kind === "morning" ? await morning(ctx(), user.id, true) : await evening(ctx(), user.id, true));
+    }
     if (!configured()) return json({ error: "증권사 키가 아직 없어요 (설정 안내를 봐 주세요)" }, 400);
     if (op === "quote") {
       const codes = (Array.isArray(b.codes) ? b.codes : []).map(String).filter((c: string) => /^[0-9A-Z]{6}$/.test(c)).slice(0, 10);

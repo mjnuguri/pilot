@@ -1,6 +1,6 @@
 // Pilot — 국내주식 모의투자 자동매매 연구실
 // 전략 엔진은 서버 봇과 같은 파일(supabase/functions/kis-bot/strategies.js)을 써요.
-import { STRATS, backtest, defaults } from "./supabase/functions/kis-bot/strategies.js?v=1";
+import { STRATS, backtest, defaults } from "./supabase/functions/kis-bot/strategies.js?v=2";
 
 const $ = s => document.querySelector(s);
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -30,7 +30,7 @@ const S = {
   st: null, set: null, rules: [], orders: [], equity: [], dry: null, busy: {},
   bt: LS.get("pl:bt", { code: "005930", name: "삼성전자", mkt: "KS", strategy: "ma", params: defaults("ma"), range: "3y", sl: 5, tp: 0 }),
   btRes: null, btBars: null, btCmp: null, pick: null, q: "", ord: { code: "", name: "", side: "buy", qty: 1, type: "market", price: "" }, quote: null,
-  ruleNew: null,
+  ruleNew: null, ai: [], aiSel: null,
 };
 
 // ---------- 서버 ----------
@@ -52,20 +52,22 @@ async function getBars(code, mkt, range) {
 
 async function loadAll() {
   if (!S.user) return;
-  const [st, set, rules, orders, eq] = await Promise.all([
+  const [st, set, rules, orders, eq, ai] = await Promise.all([
     bot("status").catch(e => ({ error: e.message })),
     sb.from("pilot_settings").select("*").eq("user_id", S.user.id).maybeSingle(),
     sb.from("pilot_rules").select("*").order("created_at"),
     sb.from("pilot_orders").select("*").order("at", { ascending: false }).limit(60),
     sb.from("pilot_equity").select("*").order("day").limit(400),
+    sb.from("pilot_ai").select("*").order("at", { ascending: false }).limit(20),
   ]);
+  S.ai = ai.data || [];
   S.st = st; S.set = set.data || null; S.rules = rules.data || []; S.orders = orders.data || []; S.equity = eq.data || [];
   render();
 }
 
 // ---------- 공통 조각 ----------
 function toast(m) { const t = $("#toast"); t.textContent = m; t.classList.add("on"); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove("on"), 3200); }
-const TABS = [["home", "홈", "◉"], ["rules", "전략", "⚙︎"], ["bt", "백테스트", "↗"], ["orders", "주문", "⇅"], ["set", "설정", "☰"]];
+const TABS = [["home", "홈", "◉"], ["rules", "전략", "⚙︎"], ["ai", "AI 부서", "✦"], ["bt", "백테스트", "↗"], ["orders", "주문", "⇅"], ["set", "설정", "☰"]];
 function nav() {
   const tabs = S.user ? TABS : TABS.filter(t => t[0] === "bt");
   return `<nav class="tabs">${tabs.map(([k, l, i]) => `<button data-view="${k}" aria-current="${S.view === k}"><b>${i}</b><span>${l}</span></button>`).join("")}</nav>`;
@@ -89,7 +91,7 @@ function render() {
   const app = $("#app");
   if (!S.user && !S.guest) { app.innerHTML = loginHtml(); return; }
   if (!S.user && S.view !== "bt") S.view = "bt";
-  const body = { home: homeHtml, rules: rulesHtml, bt: btHtml, orders: ordersHtml, set: setHtml }[S.view] || homeHtml;
+  const body = { home: homeHtml, rules: rulesHtml, ai: aiHtml, bt: btHtml, orders: ordersHtml, set: setHtml }[S.view] || homeHtml;
   app.innerHTML = `<header class="top"><h1>Pilot<span>모의투자</span></h1>${S.user ? `<span class="pill ${S.set?.bot_on ? "on" : ""}">${S.set?.bot_on ? "● 봇 켜짐" : "○ 봇 꺼짐"}</span>` : `<button class="pill" data-act="to-login">로그인</button>`}</header>
     <main>${body()}</main>${nav()}`;
   if (S.pick) { const i = $("#pick-q"); if (i) { i.focus(); i.setSelectionRange(i.value.length, i.value.length); } }
@@ -129,6 +131,7 @@ function homeHtml() {
       ${S.equity.length > 1 ? `<div id="eq-mini">${miniLine(S.equity.map(e => +e.total))}</div>` : ""}</div>`;
     h += `<div class="card"><h2>보유 종목 <small>${B.holdings.length}</small></h2>${B.holdings.length ? `<div class="rows">${B.holdings.map(x => `<div class="row"><div><b>${esc(x.name)}</b><small>${x.code} · ${x.qty}주 · 평단 ${won(x.avg)}</small></div><div class="r"><b>${won(x.value)}</b><small class="${sign(x.pl)}">${won(x.pl)} (${pct(x.rate)})</small></div></div>`).join("")}</div>` : `<p class="muted">보유 종목이 없어요.</p>`}</div>`;
   }
+  h += aiMini();
   h += botCard();
   const today = S.orders.filter(o => o.day === st.now?.day);
   h += `<div class="card"><h2>오늘 주문 <small>${today.length}</small></h2>${today.length ? orderRows(today) : `<p class="muted">오늘 낸 주문이 없어요.</p>`}</div>`;
@@ -140,7 +143,7 @@ function botCard() {
   const items = (S.dry || lr)?.items || [];
   return `<div class="card bot"><div class="bot-top"><div><h2>자동매매 봇</h2><p class="muted">장중(평일 09:00~15:20) 5분마다 규칙 ${act}개를 확인해요</p></div>
       <button class="switch ${set.bot_on ? "on" : ""}" data-act="bot-toggle" role="switch" aria-checked="${!!set.bot_on}" ${S.st?.configured ? "" : "disabled"}><i></i></button></div>
-    <ul class="bullets"><li>변동성 돌파(장중 전략)는 장중에 바로, 나머지(종가 전략)는 15:00 이후에 판단해요</li><li>손절 ${((+set.stop_loss || 0) * 100).toFixed(1)}%${+set.take_profit ? ` · 익절 ${(+set.take_profit * 100).toFixed(1)}%` : ""} · 1회 ${won(set.budget)}원 · 최대 ${set.max_positions ?? "-"}종목 · 하루 ${set.max_orders ?? "-"}건</li></ul>
+    <ul class="bullets"><li>변동성 돌파(장중 전략)는 장중에 바로, 나머지(종가 전략)는 15:00 이후에 판단해요</li>${set.ai_gate ? `<li>AI 운용위원회가 '보류'한 종목은 사지 않아요</li>` : ""}<li>손절 ${((+set.stop_loss || 0) * 100).toFixed(1)}%${+set.take_profit ? ` · 익절 ${(+set.take_profit * 100).toFixed(1)}%` : ""} · 1회 ${won(set.budget)}원 · 최대 ${set.max_positions ?? "-"}종목 · 하루 ${set.max_orders ?? "-"}건</li></ul>
     <div class="btns"><button class="btn" data-act="dry" ${S.st?.configured && act ? "" : "disabled"}>${S.busy.dry ? "점검 중…" : "지금 점검 (주문 안 함)"}</button></div>
     ${items.length ? `<div class="runlog"><p class="muted">${S.dry ? "방금 점검 결과 (최신 일봉 기준)" : `마지막 실행 ${new Date(lr.at).toLocaleString("ko-KR", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}`}</p>
       ${items.map(x => `<div class="run ${x.act || ""}"><b>${esc(x.name)}</b> <small>${esc(x.strategy || "")}</small><span>${x.act ? (x.act === "buy" ? "매수 " : "매도 ") : ""}${esc(x.note || "")}${x.why ? ` — ${esc(x.why)}` : ""}</span></div>`).join("")}</div>` : ""}
@@ -186,6 +189,73 @@ function rulesHtml() {
       <div class="grid2">${paramInputs(n.strategy, n.params, "rule")}</div>
       <div class="btns"><button class="btn primary" data-act="rule-save">저장</button><button class="btn ghost" data-act="rule-cancel">취소</button></div></div>`;
   h += `<div class="card"><h2>전략 설명</h2>${Object.values(STRATS).map(s => `<div class="sdesc"><b>${s.icon} ${esc(s.name)}</b> <span class="tag">${s.when === "intraday" ? "장중" : "종가"}</span><p>${esc(s.desc)}</p></div>`).join("")}</div>`;
+  return h;
+}
+
+// AI 부서
+const stanceCls = v => ({ "상승": "up", "공격": "up", "하락": "dn", "방어": "dn", "불안": "warn", "높음": "warn", "나쁨": "dn", "좋음": "up", "안 맞음": "dn", "잘 맞음": "up" }[v] || "");
+const kst = iso => new Date(iso).toLocaleString("ko-KR", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+const nameOf = (code, fallback) => S.rules.find(r => r.code === code)?.name || byCode(code)?.name || fallback || code;
+function todayAm() { const d = S.st?.now?.day; return S.ai.find(a => a.kind === "morning" && a.day === d); }
+function aiMini() {
+  const am = todayAm();
+  if (!am) return S.rules.some(r => r.active) ? `<div class="card ai-mini"><h2>✦ AI 부서</h2><p class="muted">오늘 아침 회의가 아직 없어요. 평일 08:40에 자동으로 열려요.</p><button class="btn sm" data-view="ai">AI 부서 보기</button></div>` : "";
+  const hold = am.verdicts.filter(v => !v.go);
+  return `<div class="card ai-mini" data-view="ai" role="button"><h2>✦ 오늘 아침 회의 <span class="badge ${stanceCls(am.summary?.stance)}">${esc(am.summary?.stance || "-")}</span></h2>
+    <p>${esc(am.summary?.title || "")}</p><p class="muted">진행 ${am.verdicts.length - hold.length} · 보류 ${hold.length}${hold.length ? ` (${hold.map(v => esc(v.name)).join(", ")})` : ""}</p></div>`;
+}
+function aiHtml() {
+  const set = S.set || {}, owner = S.st?.owner === true;
+  let h = `<div class="card"><h2>AI 부서</h2>
+    <p class="muted">부서 다섯 곳이 시장·뉴스·차트·리스크·전략 성과를 보고, 운용위원회가 종목마다 '진행/보류'를 정해요. 장이 끝나면 복기팀이 일지를 쓰고 전략 숫자를 다시 맞춰 봐요. 평일 08:40·15:40에 자동으로 열려요.</p>
+    <div class="depts-row"><span>📊 시장</span><span>📰 뉴스</span><span>📈 차트</span><span>🛡 리스크</span><span>🧪 전략</span><span>🏛 위원회</span><span>📝 복기</span></div>
+    <div class="btns"><button class="btn primary" data-ai-run="morning" ${owner && !S.busy.ai ? "" : "disabled"}>${S.busy.ai === "morning" ? "회의 중… (30초~1분)" : "아침 회의 열기"}</button>
+      <button class="btn" data-ai-run="evening" ${owner && !S.busy.ai ? "" : "disabled"}>${S.busy.ai === "evening" ? "복기 중… (30초~1분)" : "복기하기"}</button></div>
+    <label class="toggle"><span><b>위원회 '보류'를 봇이 따르기</b><small>켜면 오늘 아침 회의에서 보류된 종목은 사지 않아요. 팔기·손절은 그대로 해요.</small></span>
+      <button class="switch ${set.ai_gate ? "on" : ""}" data-act="ai-gate" role="switch" aria-checked="${!!set.ai_gate}" ${S.set ? "" : "disabled"}><i></i></button></label>
+    ${owner ? "" : `<p class="muted">홈에서 봇 주인 등록을 먼저 해 주세요.</p>`}${S.rules.some(r => r.active) ? "" : `<p class="muted">켜 둔 규칙이 없으면 자동 회의는 열리지 않아요.</p>`}</div>`;
+  if (!S.ai.length) return h + `<div class="card"><p class="muted">아직 회의 기록이 없어요.</p></div>` + aiFine();
+  const sel = S.ai.find(a => a.id === S.aiSel) || S.ai[0];
+  h += `<div class="chips">${S.ai.slice(0, 12).map(a => `<button data-ai-sel="${a.id}" aria-pressed="${a.id === sel.id}">${a.day.slice(5).replace("-", "/")} ${a.kind === "morning" ? "아침" : "저녁"}${a.manual ? "·직접" : ""}</button>`).join("")}</div>`;
+  h += sel.kind === "morning" ? amHtml(sel) : pmHtml(sel);
+  return h + aiFine();
+}
+const aiFine = () => `<p class="fine">AI 보고는 공개 시세·뉴스 제목·백테스트 숫자만 보고 쓴 참고용이에요. 틀릴 수 있고, 투자 권유가 아니에요.</p>`;
+function amHtml(a) {
+  const sm = a.summary || {};
+  let h = `<div class="card council"><div class="c-top"><h2>🏛 운용위원회</h2><span class="badge ${stanceCls(sm.stance)}">${esc(sm.stance || "-")}</span></div>
+    <p class="muted">${kst(a.at)} · ${esc(a.model || "")}</p>${sm.error ? `<p class="err">위원회 결론을 못 만들었어요: ${esc(sm.error)}</p>` : `<h3 class="title">${esc(sm.title || "")}</h3><p>${esc(sm.summary || "")}</p>`}
+    ${a.verdicts.length ? `<div class="verdicts">${a.verdicts.map(v => `<div class="v ${v.go ? "go" : "hold"}"><div class="v-top"><b>${esc(v.name || nameOf(v.code))}</b><span class="vtag">${v.go ? "진행" : "보류"}</span><span class="dots" title="확신 ${v.confidence}/5">${"●".repeat(v.confidence)}${"○".repeat(5 - v.confidence)}</span></div><p>${esc(v.reason)}</p></div>`).join("")}</div>` : ""}</div>`;
+  for (const d of a.depts || []) {
+    const tag = d.stance || d.level || "";
+    h += `<details class="card dept" ${d.error ? "" : ""}><summary><span class="d-ic">${d.icon}</span><span class="d-nm">${esc(d.name)}</span>${tag ? `<span class="badge ${stanceCls(tag)}">${esc(tag)}</span>` : ""}<span class="d-hl">${esc(d.error ? "보고 실패: " + d.error : d.headline || "")}</span></summary>
+      ${(d.points || []).length ? `<ul>${d.points.map(p => `<li>${esc(p)}</li>`).join("")}</ul>` : ""}
+      ${(d.stocks || []).length ? `<div class="d-stocks">${d.stocks.map(x => { const t = x.tone || x.state || x.fit || (x.caution === true ? "주의" : x.caution === false ? "" : ""); return `<div><b>${esc(nameOf(String(x.code), x.code))}</b>${t ? ` <span class="badge sm ${stanceCls(t)} ${x.caution ? "warn" : ""}">${esc(t)}</span>` : ""}<p>${esc(x.note || "")}</p></div>`; }).join("")}</div>` : ""}</details>`;
+  }
+  return h;
+}
+function pmHtml(a) {
+  const sm = a.summary || {}, notes = (sm.tuning || []);
+  const noteOf = t => (notes.find(n => String(n.code) === t.code || String(n.code) === t.name) || {}).note || "";
+  const list = (t, arr) => (arr || []).length ? `<h3>${t}</h3><ul>${arr.map(x => `<li>${esc(x)}</li>`).join("")}</ul>` : "";
+  let h = `<div class="card"><h2>📝 복기 일지</h2><p class="muted">${kst(a.at)} · ${esc(a.model || "")}</p>
+    ${sm.error ? `<p class="err">일지를 못 만들었어요: ${esc(sm.error)}</p>` : `<h3 class="title">${esc(sm.title || "")}</h3><p>${esc(sm.summary || "")}</p>${list("잘된 점", sm.good)}${list("아쉬운 점", sm.bad)}${list("내일 살펴볼 것", sm.tomorrow)}`}</div>`;
+  const T = a.tuning || [];
+  if (T.length) {
+    h += `<div class="card"><h2>🧪 전략 튜닝 <small>자가학습</small></h2><p class="muted">3년 일봉의 앞 70%에서 숫자를 고르고, 뒤 30%(${esc(T[0].cut)}~)에서 지금 숫자와 비교했어요. 검증 구간에서도 나을 때만 바꾸자고 제안해요.</p>`;
+    for (const t of T) {
+      const S0 = STRATS[t.strategy], ps = P => (S0?.params || []).map(p => `${p.label.split(/[(:]/)[0].trim()} ${P[p.k]}`).join(" · ");
+      const rule = S.rules.find(r => r.id === t.rule);
+      const applied = rule && Object.keys(t.best.P).every(k => +rule.params?.[k] === +t.best.P[k]);
+      h += `<div class="tune ${t.suggest ? "sug" : ""}"><div class="v-top"><b>${esc(t.name)}</b> <small>${esc(S0?.name || t.strategy)}</small><span class="vtag">${t.suggest ? "바꾸기 제안" : "지금 숫자 유지"}</span></div>
+        <table class="cmp"><thead><tr><th></th><th>숫자</th><th>학습</th><th>검증</th></tr></thead><tbody>
+          <tr><td>지금</td><td>${esc(ps(t.cur.P))}</td><td class="${sign(t.cur.train.ret)}">${pct(t.cur.train.ret)}</td><td class="${sign(t.cur.test.ret)}">${pct(t.cur.test.ret)}<small> ${pct(t.cur.test.mdd)}</small></td></tr>
+          <tr><td>후보</td><td>${esc(ps(t.best.P))}</td><td class="${sign(t.best.train.ret)}">${pct(t.best.train.ret)}</td><td class="${sign(t.best.test.ret)}">${pct(t.best.test.ret)}<small> ${pct(t.best.test.mdd)}</small></td></tr></tbody></table>
+        ${noteOf(t) ? `<p class="muted">${esc(noteOf(t))}</p>` : ""}
+        ${t.suggest && rule ? (applied ? `<p class="ok">적용했어요</p>` : `<button class="btn sm" data-tune-apply="${a.id}|${t.rule}">이 숫자로 바꾸기</button>`) : ""}</div>`;
+    }
+    h += `<p class="muted">작은 표의 작은 숫자는 그 구간의 최대 낙폭이에요. 과거에 맞춘 숫자라 앞으로도 낫다는 보장은 없어요.</p></div>`;
+  }
   return h;
 }
 
@@ -320,7 +390,7 @@ async function loadQuote() {
 }
 
 document.addEventListener("click", async e => {
-  const t = e.target.closest("button, tr[data-bt-strat]"); if (!t) { if (S.pick && !e.target.closest(".picker")) { S.pick = null; render(); } return; }
+  const t = e.target.closest("button, tr[data-bt-strat], .ai-mini[data-view]"); if (!t) { if (S.pick && !e.target.closest(".picker")) { S.pick = null; render(); } return; }
   const d = t.dataset;
   if (d.view) return setView(d.view);
   if (d.pick) { S.pick = S.pick === d.pick ? null : d.pick; S.q = ""; return render(); }
@@ -329,6 +399,21 @@ document.addEventListener("click", async e => {
   if (d.btRange) { S.bt.range = d.btRange; S.btRes = null; S.btCmp = null; LS.set("pl:bt", S.bt); return render(); }
   if (d.ruleStrat) { S.ruleNew.strategy = d.ruleStrat; S.ruleNew.params = defaults(d.ruleStrat); return render(); }
   if (d.side) { S.ord.side = d.side; return render(); }
+  if (d.aiSel) { S.aiSel = d.aiSel; return render(); }
+  if (d.aiRun) {
+    S.busy.ai = d.aiRun; render();
+    try { const r = await bot("ai", { kind: d.aiRun }); if (r.id) { S.ai.unshift(r); S.aiSel = r.id; } toast(d.aiRun === "morning" ? "아침 회의를 마쳤어요" : "복기를 마쳤어요"); } catch (err) { toast(err.message); }
+    S.busy.ai = false; return render();
+  }
+  if (d.tuneApply) {
+    const [aid, rid] = d.tuneApply.split("|"), a = S.ai.find(x => x.id === aid), t = a?.tuning?.find(x => x.rule === rid), r = S.rules.find(x => x.id === rid);
+    if (!t || !r) return toast("규칙을 찾지 못했어요");
+    if (!confirm(`${r.name} 규칙의 숫자를 바꿀까요?\n${JSON.stringify(r.params)} → ${JSON.stringify(t.best.P)}`)) return;
+    const params = { ...r.params, ...t.best.P };
+    const { error } = await sb.from("pilot_rules").update({ params }).eq("id", r.id);
+    if (error) return toast(error.message);
+    r.params = params; toast("규칙 숫자를 바꿨어요"); return render();
+  }
   if (d.ruleToggle) { const r = S.rules.find(x => x.id === d.ruleToggle); r.active = !r.active; render(); const { error } = await sb.from("pilot_rules").update({ active: r.active }).eq("id", r.id); if (error) { r.active = !r.active; toast(error.message); render(); } return; }
   if (d.ruleDel) { const r = S.rules.find(x => x.id === d.ruleDel); if (!confirm(`'${r.name} · ${STRATS[r.strategy]?.name}' 규칙을 지울까요?`)) return; const { error } = await sb.from("pilot_rules").delete().eq("id", r.id); if (error) return toast(error.message); S.rules = S.rules.filter(x => x.id !== r.id); return render(); }
   if (d.ruleBt) { const r = S.rules.find(x => x.id === d.ruleBt), k = byCode(r.code); S.bt = { ...S.bt, code: r.code, name: r.name, mkt: k?.mkt || "KS", strategy: r.strategy, params: { ...defaults(r.strategy), ...r.params }, sl: +((+S.set?.stop_loss || 0) * 100).toFixed(1), tp: +((+S.set?.take_profit || 0) * 100).toFixed(1) }; LS.set("pl:bt", S.bt); setView("bt"); return runBt(); }
@@ -343,6 +428,7 @@ document.addEventListener("click", async e => {
       if (on && !confirm("자동매매 봇을 켤까요?\n장중 5분마다 규칙대로 모의계좌에 시장가 주문을 내요.")) return;
       if (await saveSet({ bot_on: on })) { toast(on ? "봇을 켰어요" : "봇을 껐어요"); render(); } return;
     }
+    case "ai-gate": { const on = !S.set.ai_gate; if (await saveSet({ ai_gate: on })) toast(on ? "위원회 '보류'를 봇이 따라요" : "위원회 판단과 상관없이 규칙대로 사요"); return render(); }
     case "dry": S.busy.dry = true; render(); try { S.dry = await bot("run", { dry: true }); if (S.dry.skipped) toast(S.dry.skipped); } catch (e) { toast(e.message); } S.busy.dry = false; return render();
     case "rule-new": S.ruleNew = { code: "", name: "", mkt: "", strategy: "ma", params: defaults("ma") }; return render();
     case "rule-cancel": S.ruleNew = null; return render();
