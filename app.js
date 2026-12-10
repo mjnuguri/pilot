@@ -1,6 +1,6 @@
 // Pilot — 국내주식 모의투자 자동매매 연구실
 // 전략 엔진은 서버 봇과 같은 파일(supabase/functions/kis-bot/strategies.js)을 써요.
-import { STRATS, GROUPS, backtest, defaults } from "./supabase/functions/kis-bot/strategies.js?v=3";
+import { STRATS, GROUPS, backtest, defaults } from "./supabase/functions/kis-bot/strategies.js?v=4";
 
 const $ = s => document.querySelector(s);
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -30,7 +30,7 @@ const S = {
   st: null, set: null, rules: [], orders: [], equity: [], dry: null, busy: {},
   bt: LS.get("pl:bt", { code: "005930", name: "삼성전자", mkt: "KS", strategy: "ma", params: defaults("ma"), range: "3y", sl: 5, tp: 0 }),
   btRes: null, btBars: null, btCmp: null, pick: null, q: "", ord: { code: "", name: "", side: "buy", qty: 1, type: "market", price: "" }, quote: null,
-  ruleNew: null, ai: [], aiSel: null, push: { on: false, prefs: {} },
+  ruleNew: null, ai: [], aiSel: null, learn: [], push: { on: false, prefs: {} },
 };
 // 알림에서 열 때 ?v=ai 처럼 화면을 정해요
 { const v = new URLSearchParams(location.search).get("v"); if (v && ["home", "rules", "ai", "bt", "orders", "set"].includes(v)) { S.view = v; history.replaceState(null, "", location.pathname); } }
@@ -54,15 +54,16 @@ async function getBars(code, mkt, range) {
 
 async function loadAll() {
   if (!S.user) return;
-  const [st, set, rules, orders, eq, ai] = await Promise.all([
+  const [st, set, rules, orders, eq, ai, learn] = await Promise.all([
     bot("status").catch(e => ({ error: e.message })),
     sb.from("pilot_settings").select("*").eq("user_id", S.user.id).maybeSingle(),
     sb.from("pilot_rules").select("*").order("created_at"),
     sb.from("pilot_orders").select("*").order("at", { ascending: false }).limit(60),
     sb.from("pilot_equity").select("*").order("day").limit(400),
     sb.from("pilot_ai").select("*").order("at", { ascending: false }).limit(20),
+    sb.from("pilot_learn").select("*").order("at", { ascending: false }).limit(30),
   ]);
-  S.ai = ai.data || [];
+  S.ai = ai.data || []; S.learn = learn.data || [];
   await loadPush();
   S.st = st; S.set = set.data || null; S.rules = rules.data || []; S.orders = orders.data || []; S.equity = eq.data || [];
   render();
@@ -180,7 +181,7 @@ function miniLine(v, w = 320, h = 54) {
 function rulesHtml() {
   let h = `<div class="card"><h2>내 규칙 <small>${S.rules.length}</small></h2><p class="muted">종목 하나에 전략 하나. 켜 둔 규칙만 봇이 따라요.</p>`;
   h += S.rules.length ? `<div class="rules">${S.rules.map(r => `<div class="rule ${r.active ? "" : "off"}">
-      <div class="rule-top"><div><b>${esc(r.name)}</b> <small>${r.code}</small></div><button class="switch sm ${r.active ? "on" : ""}" data-rule-toggle="${r.id}" role="switch" aria-checked="${r.active}"><i></i></button></div>
+      <div class="rule-top"><div><b>${esc(r.name)}</b> <small>${r.code}</small>${r.off_by === "learn" && !r.active ? ` <span class="tag">자가학습이 끔</span>` : ""}</div><button class="switch sm ${r.active ? "on" : ""}" data-rule-toggle="${r.id}" role="switch" aria-checked="${r.active}"><i></i></button></div>
       <div class="rule-s">${STRATS[r.strategy]?.icon || ""} ${esc(STRATS[r.strategy]?.name || r.strategy)} <small>${esc(paramText(r.strategy, r.params))}</small></div>
       <div class="btns"><button class="btn sm" data-rule-bt="${r.id}">백테스트</button><button class="btn sm ghost" data-rule-del="${r.id}">삭제</button></div></div>`).join("")}</div>`
     : `<p class="muted">아직 규칙이 없어요. 아래에서 만들거나, 백테스트에서 '이 설정으로 규칙 만들기'를 눌러요.</p>`;
@@ -217,11 +218,33 @@ function aiHtml() {
     <label class="toggle"><span><b>위원회 '보류'를 봇이 따르기</b><small>켜면 오늘 아침 회의에서 보류된 종목은 사지 않아요. 팔기·손절은 그대로 해요.</small></span>
       <button class="switch ${set.ai_gate ? "on" : ""}" data-act="ai-gate" role="switch" aria-checked="${!!set.ai_gate}" ${S.set ? "" : "disabled"}><i></i></button></label>
     ${owner ? "" : `<p class="muted">홈에서 봇 주인 등록을 먼저 해 주세요.</p>`}${S.rules.some(r => r.active) ? "" : `<p class="muted">켜 둔 규칙이 없으면 자동 회의는 열리지 않아요.</p>`}</div>`;
+  h += learnHtml();
   if (!S.ai.length) return h + `<div class="card"><p class="muted">아직 회의 기록이 없어요.</p></div>` + aiFine();
   const sel = S.ai.find(a => a.id === S.aiSel) || S.ai[0];
   h += `<div class="chips">${S.ai.slice(0, 12).map(a => `<button data-ai-sel="${a.id}" aria-pressed="${a.id === sel.id}">${a.day.slice(5).replace("-", "/")} ${a.kind === "morning" ? "아침" : "저녁"}${a.manual ? "·직접" : ""}</button>`).join("")}</div>`;
   h += sel.kind === "morning" ? amHtml(sel) : pmHtml(sel);
   return h + aiFine();
+}
+const LACT = { tune: ["숫자 조정", ""], switch: ["전략 바꿈", "warn"], switch_on: ["전략 바꿔 다시 켬", "up"], on: ["다시 켬", "up"], off: ["끔", "dn"] };
+const ruleTxt = x => x ? `${STRATS[x.strategy]?.icon || ""} ${STRATS[x.strategy]?.name || x.strategy} · ${paramText(x.strategy, x.params)}${x.active === false ? " (꺼짐)" : ""}` : "";
+function learnHtml() {
+  const s = S.set || {}, on = !!s.auto_learn;
+  let h = `<div class="card"><div class="bot-top"><div><h2>🧠 자동 자가학습</h2><p class="muted">평일 15:40 복기 때 규칙마다 3년 일봉을 다시 검증해서, <b>검증 구간에서도 확실히 나을 때만</b> 스스로 바꿔요.</p></div>
+      <button class="switch ${on ? "on" : ""}" data-act="learn-toggle" role="switch" aria-checked="${on}" ${S.set ? "" : "disabled"}><i></i></button></div>
+    <ul class="bullets"><li><b>숫자 조정</b>: 같은 전략에서 더 나은 숫자로</li><li><b>전략 바꿈</b>: 지금 전략이 검증 구간에서 약하고, 다른 전략이 학습·검증 구간 모두 낫고 실제로 수익이 났을 때</li><li><b>끔</b>: 검증 구간 -15% 아래인데 대안이 없을 때 · 나중에 회복하면 <b>다시 켬</b></li>
+      <li>안전장치: 한 규칙은 7일에 한 번만 바꿔요 · 보유 중인 종목은 전략을 바꾸거나 끄지 않아요 · 하루 변경 수 한도 · 바뀌면 알림 · 언제든 되돌리기</li></ul>
+    ${on ? `<label class="toggle sm"><span><b>전략 갈아타기 허용</b><small>끄면 숫자 조정·끄기·다시 켜기만 해요</small></span><button class="switch sm ${s.learn_switch !== false ? "on" : ""}" data-act="learn-switch" role="switch" aria-checked="${s.learn_switch !== false}"><i></i></button></label>
+      <label class="toggle sm"><span><b>하루 최대 변경</b><small>한 번 복기에서 바꿀 수 있는 규칙 수</small></span><span class="stepper"><button class="btn sm" data-learn-max="-1">−</button><b>${s.learn_max ?? 3}</b><button class="btn sm" data-learn-max="1">+</button></span></label>` : ""}
+  </div>`;
+  if (S.learn.length) {
+    h += `<div class="card"><h2>자가학습 변경 기록 <small>${S.learn.length}</small></h2><div class="lrows">${S.learn.map(l => {
+      const [lab, cls] = LACT[l.action] || [l.action, ""];
+      return `<div class="lrow ${l.undone ? "undone" : ""}"><div class="v-top"><b>${esc(l.name || "")}</b><span class="badge sm ${cls}">${lab}</span><small class="r">${kst(l.at)}</small></div>
+        <p class="chg"><span>${esc(ruleTxt(l.before))}</span><i>→</i><span>${esc(ruleTxt(l.after))}</span></p><p class="muted">${esc(l.why || "")}</p>
+        ${l.undone ? `<small>되돌렸어요</small>` : `<button class="btn sm ghost" data-learn-undo="${l.id}">되돌리기</button>`}</div>`;
+    }).join("")}</div></div>`;
+  }
+  return h;
 }
 const aiFine = () => `<p class="fine">AI 보고는 공개 시세·뉴스 제목·백테스트 숫자만 보고 쓴 참고용이에요. 틀릴 수 있고, 투자 권유가 아니에요.</p>`;
 function amHtml(a) {
@@ -243,6 +266,8 @@ function pmHtml(a) {
   const list = (t, arr) => (arr || []).length ? `<h3>${t}</h3><ul>${arr.map(x => `<li>${esc(x)}</li>`).join("")}</ul>` : "";
   let h = `<div class="card"><h2>📝 복기 일지</h2><p class="muted">${kst(a.at)} · ${esc(a.model || "")}</p>
     ${sm.error ? `<p class="err">일지를 못 만들었어요: ${esc(sm.error)}</p>` : `<h3 class="title">${esc(sm.title || "")}</h3><p>${esc(sm.summary || "")}</p>${list("잘된 점", sm.good)}${list("아쉬운 점", sm.bad)}${list("내일 살펴볼 것", sm.tomorrow)}`}</div>`;
+  const L = a.learn || [];
+  if (L.length) h += `<div class="card"><h2>🧠 오늘 자가학습</h2>${L.map(l => { const [lab, cls] = LACT[l.act] || [l.act, ""]; return `<div class="lrow"><div class="v-top"><b>${esc(l.name)}</b><span class="badge sm ${l.skipped ? "" : cls}">${l.skipped ? "건너뜀" : lab}</span></div>${l.to && !l.skipped ? `<p class="chg"><span>${esc(ruleTxt(l.from))}</span><i>→</i><span>${esc(ruleTxt(l.to))}</span></p>` : ""}<p class="muted">${esc(l.skipped ? `${lab}: ${l.skipped}` : l.why)}</p></div>`; }).join("")}</div>`;
   const T = a.tuning || [];
   if (T.length) {
     h += `<div class="card"><h2>🧪 전략 튜닝 <small>자가학습</small></h2><p class="muted">3년 일봉의 앞 70%에서 숫자를 고르고, 뒤 30%(${esc(T[0].cut)}~)에서 지금 숫자와 비교했어요. 검증 구간에서도 나을 때만 바꾸자고 제안해요.</p>`;
@@ -377,7 +402,7 @@ const isIOS = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.p
 const standalone = () => matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
 const pushOK = () => "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
 const b64u = s => { const p = "=".repeat((4 - s.length % 4) % 4), b = atob((s + p).replace(/-/g, "+").replace(/_/g, "/")); return Uint8Array.from([...b].map(c => c.charCodeAt(0))); };
-const PUSH_KINDS = [["orders", "자동 주문", "봇이 사고팔 때 (손절·익절 포함)"], ["fails", "주문 실패", "증권사가 주문을 거절했을 때"], ["meetings", "AI 회의", "08:40 아침 회의 결론 · 15:40 복기"], ["errors", "봇 오류", "증권사 연결 오류 등 (하루 한 번)"]];
+const PUSH_KINDS = [["orders", "자동 주문", "봇이 사고팔 때 (손절·익절 포함)"], ["fails", "주문 실패", "증권사가 주문을 거절했을 때"], ["meetings", "AI 회의", "08:40 아침 회의 결론 · 15:40 복기"], ["learn", "자가학습", "규칙의 숫자·전략을 스스로 바꿨을 때"], ["errors", "봇 오류", "증권사 연결 오류 등 (하루 한 번)"]];
 async function pushSub() { if (!pushOK()) return null; const reg = await navigator.serviceWorker.getRegistration(); return reg ? reg.pushManager.getSubscription() : null; }
 async function saveSub(sub, prefs) {
   const j = sub.toJSON();
@@ -462,6 +487,18 @@ document.addEventListener("click", async e => {
   if (d.side) { S.ord.side = d.side; return render(); }
   if (d.aiSel) { S.aiSel = d.aiSel; return render(); }
   if (d.pushPref) return setPushPref(d.pushPref);
+  if (d.learnMax) { const v = Math.max(1, Math.min(10, (S.set.learn_max ?? 3) + Number(d.learnMax))); if (await saveSet({ learn_max: v })) render(); return; }
+  if (d.learnUndo) {
+    const l = S.learn.find(x => x.id === d.learnUndo), r = S.rules.find(x => x.id === l?.rule_id);
+    if (!l || !r) return toast("규칙을 찾지 못했어요 (지워졌을 수 있어요)");
+    if (!confirm(`${l.name} 규칙을 바꾸기 전으로 되돌릴까요?\n${ruleTxt(l.before)}`)) return;
+    const patch = { strategy: l.before.strategy, params: l.before.params || {}, active: l.before.active !== false, off_by: null };
+    const { error } = await sb.from("pilot_rules").update(patch).eq("id", r.id);
+    if (error) return toast(error.message);
+    Object.assign(r, patch);
+    await sb.from("pilot_learn").update({ undone: true }).eq("id", l.id); l.undone = true;
+    toast("되돌렸어요 · 이 규칙은 7일 동안 자가학습이 다시 바꾸지 않아요"); return render();
+  }
   if (d.aiRun) {
     S.busy.ai = d.aiRun; render();
     try { const r = await bot("ai", { kind: d.aiRun }); if (r.id) { S.ai.unshift(r); S.aiSel = r.id; } toast(d.aiRun === "morning" ? "아침 회의를 마쳤어요" : "복기를 마쳤어요"); } catch (err) { toast(err.message); }
@@ -476,7 +513,7 @@ document.addEventListener("click", async e => {
     if (error) return toast(error.message);
     r.params = params; toast("규칙 숫자를 바꿨어요"); return render();
   }
-  if (d.ruleToggle) { const r = S.rules.find(x => x.id === d.ruleToggle); r.active = !r.active; render(); const { error } = await sb.from("pilot_rules").update({ active: r.active }).eq("id", r.id); if (error) { r.active = !r.active; toast(error.message); render(); } return; }
+  if (d.ruleToggle) { const r = S.rules.find(x => x.id === d.ruleToggle); r.active = !r.active; r.off_by = null; render(); const { error } = await sb.from("pilot_rules").update({ active: r.active, off_by: null }).eq("id", r.id); if (error) { r.active = !r.active; toast(error.message); render(); } return; }
   if (d.ruleDel) { const r = S.rules.find(x => x.id === d.ruleDel); if (!confirm(`'${r.name} · ${STRATS[r.strategy]?.name}' 규칙을 지울까요?`)) return; const { error } = await sb.from("pilot_rules").delete().eq("id", r.id); if (error) return toast(error.message); S.rules = S.rules.filter(x => x.id !== r.id); return render(); }
   if (d.ruleBt) { const r = S.rules.find(x => x.id === d.ruleBt), k = byCode(r.code); S.bt = { ...S.bt, code: r.code, name: r.name, mkt: k?.mkt || "KS", strategy: r.strategy, params: { ...defaults(r.strategy), ...r.params }, sl: +((+S.set?.stop_loss || 0) * 100).toFixed(1), tp: +((+S.set?.take_profit || 0) * 100).toFixed(1) }; LS.set("pl:bt", S.bt); setView("bt"); return runBt(); }
   switch (d.act) {
@@ -490,6 +527,8 @@ document.addEventListener("click", async e => {
       if (on && !confirm("자동매매 봇을 켤까요?\n장중 5분마다 규칙대로 모의계좌에 시장가 주문을 내요.")) return;
       if (await saveSet({ bot_on: on })) { toast(on ? "봇을 켰어요" : "봇을 껐어요"); render(); } return;
     }
+    case "learn-toggle": { const on = !S.set.auto_learn; if (on && !confirm("자동 자가학습을 켤까요?\n평일 15:40 복기 때 검증된 경우에만 규칙의 숫자나 전략을 스스로 바꿔요. 바뀌면 알림이 오고, 언제든 되돌릴 수 있어요.")) return; if (await saveSet({ auto_learn: on })) toast(on ? "자동 자가학습을 켰어요" : "자동 자가학습을 껐어요 · 제안만 보여줘요"); return render(); }
+    case "learn-switch": { if (await saveSet({ learn_switch: S.set.learn_switch === false })) render(); return; }
     case "push": return S.push.on ? disablePush() : enablePush();
     case "push-test": try { const r = await bot("push_test"); toast(r.sent ? "시험 알림을 보냈어요 · 곧 도착해요" : "보낼 기기가 없어요. 알림을 다시 켜 주세요"); } catch (err) { toast(err.message); } return;
     case "ai-gate": { const on = !S.set.ai_gate; if (await saveSet({ ai_gate: on })) toast(on ? "위원회 '보류'를 봇이 따라요" : "위원회 판단과 상관없이 규칙대로 사요"); return render(); }

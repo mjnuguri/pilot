@@ -122,3 +122,34 @@ create policy "own push" on public.pilot_push_subs for all to authenticated usin
 revoke all on public.pilot_push_subs from anon;
 grant select, insert, update, delete on public.pilot_push_subs to authenticated;
 grant select, insert, update, delete on public.pilot_push_subs to service_role;
+
+-- ---------- 자동 자가학습 ----------
+alter table public.pilot_settings add column if not exists auto_learn boolean not null default false;   -- 저녁 복기 때 검증된 변경을 자동 적용
+alter table public.pilot_settings add column if not exists learn_switch boolean not null default true;  -- 전략 갈아타기까지 허용
+alter table public.pilot_settings add column if not exists learn_max integer not null default 3;        -- 하루 최대 변경 수
+alter table public.pilot_rules add column if not exists off_by text;                                    -- 'learn'이면 자가학습이 끈 규칙
+
+create table if not exists public.pilot_learn (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  rule_id uuid references public.pilot_rules(id) on delete cascade,
+  at timestamptz not null default now(),
+  day date not null default (now() at time zone 'Asia/Seoul')::date,
+  name text,
+  action text not null,          -- tune | switch | off | on
+  before jsonb not null,         -- { strategy, params, active }
+  after jsonb not null,
+  why text,
+  evidence jsonb,
+  undone boolean not null default false
+);
+create index if not exists pilot_learn_user on public.pilot_learn(user_id, at desc);
+alter table public.pilot_learn enable row level security;
+drop policy if exists "own learn read" on public.pilot_learn;
+create policy "own learn read" on public.pilot_learn for select to authenticated using (auth.uid() = user_id);
+drop policy if exists "own learn undo" on public.pilot_learn;
+create policy "own learn undo" on public.pilot_learn for update to authenticated using (auth.uid() = user_id) with check (auth.uid() = user_id);
+revoke all on public.pilot_learn from anon;
+grant select, update on public.pilot_learn to authenticated;
+grant select, insert, update, delete on public.pilot_learn to service_role;
+alter table public.pilot_ai add column if not exists learn jsonb;   -- 그날 자가학습이 바꾼 것

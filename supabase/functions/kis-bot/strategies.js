@@ -503,3 +503,35 @@ export function optimize(id, cur, bars, risk = {}) {
     suggest: better,
   };
 }
+
+// ---------- 자동 자가학습: 규칙 하나를 어떻게 할지 ----------
+// 모두 같은 '학습 70% / 검증 30%' 나눔에서 비교해요. 검증 구간에서 확실히 나을 때만 바꿔요.
+export const scoreOf = x => x.ret + x.mdd * 0.5 - (x.n < 2 ? 0.05 : 0);
+export function learnPlan(cur, bars, risk, opt = {}) {
+  const own = optimize(cur.strategy, cur.params || {}, bars, risk);
+  if (!own) return { act: null, why: "데이터가 부족해요" };
+  const curTr = scoreOf(own.cur.train), curTe = scoreOf(own.cur.test);
+  const tune = own.suggest && own.best.test.n >= 2 && scoreOf(own.best.test) - curTe >= 0.02 ? { strategy: cur.strategy, P: own.best.P, train: own.best.train, test: own.best.test } : null;
+  const now = tune ? tune.test : own.cur.test;
+  let sw = null;
+  if (opt.allowSwitch) {
+    for (const id of Object.keys(STRATS)) {
+      if (id === cur.strategy) continue;
+      const o = optimize(id, {}, bars, risk); if (!o) continue;
+      const c = o.best;
+      if (c.test.n < 2 || c.test.ret <= 0 || scoreOf(c.train) <= curTr || scoreOf(c.test) <= scoreOf(now) + 0.05) continue;
+      if (!sw || scoreOf(c.test) > scoreOf(sw.test)) sw = { strategy: id, P: c.P, train: c.train, test: c.test };
+    }
+  }
+  const ev = { cut: own.cut, cur: { strategy: cur.strategy, P: own.cur.P, train: own.cur.train, test: own.cur.test }, tune, sw };
+  const p1 = v => `${v > 0 ? "+" : ""}${(v * 100).toFixed(1)}%`;
+  if (opt.active === false) {   // 자가학습이 꺼 둔 규칙: 회복하면 다시 켜요
+    if (sw && sw.test.ret > 0) return { act: "switch_on", to: sw, ev, why: `'${STRATS[sw.strategy].name}' 전략으로 바꾸면 검증 구간 ${p1(sw.test.ret)}라서 다시 켜요` };
+    if (now.ret > 0 && scoreOf(now) > 0) return { act: "on", to: tune || { strategy: cur.strategy, P: own.cur.P, test: own.cur.test }, ev, why: `검증 구간 성적이 ${p1(now.ret)}로 회복해서 다시 켜요` };
+    return { act: null, ev, why: "아직 회복하지 않았어요" };
+  }
+  if (sw && scoreOf(now) < 0) return { act: "switch", to: sw, ev, why: `검증 구간에서 지금 전략은 ${p1(now.ret)}, '${STRATS[sw.strategy].name}' 전략은 ${p1(sw.test.ret)}예요 (학습 구간도 더 나아요)` };
+  if (tune) return { act: "tune", to: tune, ev, why: `검증 구간 ${p1(own.cur.test.ret)} → ${p1(tune.test.ret)}, 낙폭 ${p1(own.cur.test.mdd)} → ${p1(tune.test.mdd)}` };
+  if (now.ret < -0.15 && now.n >= 2) return { act: "off", ev, why: `검증 구간 ${p1(now.ret)}로 계속 나쁘고, 더 나은 대안이 없어요` };
+  return { act: null, ev, why: "지금 그대로가 나아요" };
+}

@@ -2,7 +2,7 @@
 // 부서 5곳이 각자 데이터를 보고 보고서를 쓰면, 운용위원회가 종목마다 '진행/보류'를 정해요.
 // AI는 주문을 직접 내지 않아요. 봇은 설정에서 켠 경우에만 '보류' 종목의 매수를 건너뛰어요.
 // 비밀값: ZAI_API_KEY (다른 앱과 공용 GLM 키), 선택: ZAI_MODEL_CHAT(기본 glm-5.3-flash)
-import { STRATS, backtest, indicators, optimize } from "./strategies.js";
+import { STRATS, backtest, indicators, optimize, learnPlan } from "./strategies.js";
 
 // deno-lint-ignore no-explicit-any
 type Any = any;
@@ -154,7 +154,7 @@ export async function evening(ctx: Ctx, owner: string, manual: boolean, test?: T
   const { admin } = ctx;
   const now = ctx.seoul();
   const q = async (f: () => Any) => test ? { data: null } : await f();
-  const rules = test ? test.rules : (await admin.from("pilot_rules").select("*").eq("user_id", owner).eq("active", true)).data;
+  const rules = test ? test.rules : (await admin.from("pilot_rules").select("*").eq("user_id", owner).or("active.eq.true,off_by.eq.learn").order("created_at")).data;
   const set = test ? test.set : (await admin.from("pilot_settings").select("*").eq("user_id", owner).maybeSingle()).data;
   const { data: orders } = await q(() => admin.from("pilot_orders").select("*").eq("user_id", owner).eq("day", now.day).order("at"));
   const { data: eq } = await q(() => admin.from("pilot_equity").select("*").eq("user_id", owner).order("day", { ascending: false }).limit(2));
@@ -162,17 +162,40 @@ export async function evening(ctx: Ctx, owner: string, manual: boolean, test?: T
   const bal = !test && ctx.configured() ? await ctx.kisBalance().catch(() => null) : null;
   const risk = { sl: +set?.stop_loss || 0, tp: +set?.take_profit || 0 };
 
-  // 전략 튜닝 (3년 일봉: 앞 70%로 고르고 뒤 30%로 검증)
+  // 전략 튜닝 (3년 일봉: 앞 70%로 고르고 뒤 30%로 검증) + 자동 자가학습
   const seen = new Set<string>();
-  const tuning: Any[] = [];
+  const tuning: Any[] = [], learn: Any[] = [];
+  const auto = !!set?.auto_learn, maxN = Math.max(0, Math.min(10, Number(set?.learn_max ?? 3)));
+  const held = new Set((bal?.holdings || []).map((h: Any) => h.code));
+  const { data: recent } = await q(() => admin.from("pilot_learn").select("rule_id").eq("user_id", owner).eq("undone", false).gte("at", new Date(Date.now() - 7 * 864e5).toISOString()));
+  const cool = new Set((recent || []).map((x: Any) => x.rule_id));
+  let changed = 0;
   for (const r of (rules || [])) {
-    if (seen.has(r.code) || tuning.length >= 8) continue; seen.add(r.code);
+    if (seen.has(r.code) || seen.size >= 10) continue; seen.add(r.code);
     try {
       const bars = await ctx.yahooDaily(r.code, "3y");
-      const o = bars.length > 250 ? optimize(r.strategy, r.params || {}, bars, risk) : null;
-      if (o) tuning.push({ rule: r.id, code: r.code, name: r.name, strategy: r.strategy, ...o });
+      if (bars.length <= 250) continue;
+      if (r.active) { const o = optimize(r.strategy, r.params || {}, bars, risk); if (o) tuning.push({ rule: r.id, code: r.code, name: r.name, strategy: r.strategy, ...o }); }
+      if (!auto) continue;
+      const plan = learnPlan({ strategy: r.strategy, params: r.params }, bars, risk, { allowSwitch: set?.learn_switch !== false, active: r.active });
+      if (!plan.act) continue;
+      const item: Any = { rule: r.id, code: r.code, name: r.name, act: plan.act, why: plan.why, from: { strategy: r.strategy, params: r.params, active: r.active }, ev: plan.ev };
+      if (cool.has(r.id)) { learn.push({ ...item, skipped: "최근 7일 안에 바꾼 규칙이라 이번엔 건너뛰어요" }); continue; }
+      if ((plan.act === "switch" || plan.act === "off") && held.has(r.code)) { learn.push({ ...item, skipped: "보유 중이라 정리된 뒤에 바꿀게요" }); continue; }
+      if (changed >= maxN) { learn.push({ ...item, skipped: `오늘 변경 한도(${maxN}건)를 다 썼어요` }); continue; }
+      const to = plan.to ? { strategy: plan.to.strategy, params: { ...plan.to.P } } : null;
+      const after = plan.act === "off" ? { strategy: r.strategy, params: r.params, active: false } : { strategy: to!.strategy, params: to!.params, active: true };
+      item.to = after;
+      if (!test) {
+        const patch: Any = { strategy: after.strategy, params: after.params, active: after.active, off_by: plan.act === "off" ? "learn" : null };
+        const { error } = await admin.from("pilot_rules").update(patch).eq("id", r.id);
+        if (error) { learn.push({ ...item, skipped: "저장 실패: " + error.message }); continue; }
+        await admin.from("pilot_learn").insert({ user_id: owner, rule_id: r.id, day: now.day, name: r.name, action: plan.act === "switch_on" ? "switch" : plan.act, before: item.from, after, why: plan.why, evidence: plan.ev });
+      }
+      changed++; learn.push(item);
     } catch { /* 건너뜀 */ }
   }
+  const ACT: Record<string, string> = { tune: "숫자 조정", switch: "전략 바꿈", switch_on: "전략 바꿔 다시 켬", on: "다시 켬", off: "끔" };
   const t0 = eq?.[0], t1 = eq?.[1];
   const data = `[데이터]
 오늘(${now.day}) 주문: ${(orders || []).map((o: Any) => `${o.name} ${o.side === "buy" ? "매수" : "매도"} ${o.qty}주 ${won(o.price)}원 ${o.kind === "auto" ? "자동" : "수동"} ${o.ok ? "접수" : "실패(" + (o.msg || "") + ")"} — ${o.reason || ""}`).join(" / ") || "없음"}
@@ -180,13 +203,14 @@ export async function evening(ctx: Ctx, owner: string, manual: boolean, test?: T
 보유: ${(bal?.holdings || []).map((h: Any) => `${h.name} ${h.qty}주 ${p1(h.rate)}`).join(", ") || "없음"}
 아침 회의 결론: ${am?.summary?.title || "없음"} · ${(am?.verdicts || []).map((v: Any) => `${v.name} ${v.go ? "진행" : "보류"}`).join(", ") || "-"}
 전략 튜닝 (학습 구간에서 고른 숫자를 검증 구간에서 확인, suggest=true면 바꾸면 검증 구간도 나아짐):
-${tuning.map(t => `${t.name} · ${STRATS[t.strategy as keyof typeof STRATS]?.name}: 지금 ${JSON.stringify(t.cur.P)} 검증 ${p1(t.cur.test.ret)}(낙폭 ${p1(t.cur.test.mdd)}) → 후보 ${JSON.stringify(t.best.P)} 검증 ${p1(t.best.test.ret)}(낙폭 ${p1(t.best.test.mdd)}) suggest=${t.suggest}`).join("\n") || "규칙 없음"}`;
-  const a = await ask(`너는 복기팀이야. 오늘 봇이 한 일과 결과를 돌아보고 내일을 준비하는 일지를 써. 전략 튜닝 결과는 '과거 데이터에 맞춘 것이라 앞으로도 그렇다는 보장은 없다'는 점을 감안해 설명해.
+${tuning.map(t => `${t.name} · ${STRATS[t.strategy as keyof typeof STRATS]?.name}: 지금 ${JSON.stringify(t.cur.P)} 검증 ${p1(t.cur.test.ret)}(낙폭 ${p1(t.cur.test.mdd)}) → 후보 ${JSON.stringify(t.best.P)} 검증 ${p1(t.best.test.ret)}(낙폭 ${p1(t.best.test.mdd)}) suggest=${t.suggest}`).join("\n") || "규칙 없음"}
+자동 자가학습: ${auto ? (learn.map(l => `${l.name} ${ACT[l.act]}${l.skipped ? `(건너뜀: ${l.skipped})` : l.to ? ` → ${STRATS[l.to.strategy as keyof typeof STRATS]?.name} ${JSON.stringify(l.to.params)}` : ""} — ${l.why}`).join(" / ") || "바꾼 것 없음") : "꺼져 있음"}`;
+  const a = await ask(`너는 복기팀이야. 오늘 봇이 한 일과 결과를 돌아보고 내일을 준비하는 일지를 써. 자동 자가학습이 규칙을 바꿨으면 무엇을 왜 바꿨는지 꼭 한 줄 넣어. 전략 튜닝 결과는 '과거 데이터에 맞춘 것이라 앞으로도 그렇다는 보장은 없다'는 점을 감안해 설명해.
 ${RULES}
 ${data}
 출력 JSON: {"title":"오늘 한 줄","summary":"2~3문장","good":["잘된 점 0~3개"],"bad":["아쉬운 점 0~3개"],"tomorrow":["내일 살펴볼 것 1~3개"],"tuning":[{"code":"6자리 종목코드","note":"제안 설명 한두 문장"}]}`, 2500);
   const summary = a.result || { error: a.error };
-  const row = { user_id: owner, day: now.day, kind: "evening", manual, depts: [{ id: "review", icon: "📝", name: "복기팀", ...(a.result || {}), error: a.error }], verdicts: [], summary, tuning, model: a.model };
+  const row = { user_id: owner, day: now.day, kind: "evening", manual, depts: [{ id: "review", icon: "📝", name: "복기팀", ...(a.result || {}), error: a.error }], verdicts: [], summary, tuning, learn, model: a.model };
   if (test) return row;
   const { data: saved } = await admin.from("pilot_ai").insert(row).select().single();
   return saved || row;

@@ -253,7 +253,7 @@ Deno.serve(async req => {
       if (cb.job === "push_probe" && cb.sub) return json(await probe(cb.sub));
       // 시험: 예시 규칙으로 회의만 열고 저장하지 않아요 (비밀 헤더로만)
       if (cb.job === "ai_test") {
-        const t = { rules: Array.isArray(cb.rules) ? cb.rules.slice(0, 5) : [], set: { budget: 1000000, max_positions: 5, max_orders: 10, stop_loss: 0.05, take_profit: 0 } };
+        const t = { rules: Array.isArray(cb.rules) ? cb.rules.slice(0, 5) : [], set: { budget: 1000000, max_positions: 5, max_orders: 10, stop_loss: 0.05, take_profit: 0, ...(cb.set || {}) } };
         return json(cb.kind === "evening" ? await evening(ctx(), "test", true, t) : await morning(ctx(), "test", true, t));
       }
       if (cb.job === "ai_am" || cb.job === "ai_pm") {
@@ -269,6 +269,9 @@ Deno.serve(async req => {
         } else {
           const sug = (r.tuning || []).filter((t: Any) => t.suggest).length;
           await notify(admin, owner, "meetings", { title: "📝 오늘 복기", body: `${sm.title || "복기를 마쳤어요"}${sug ? `\n전략 튜닝 제안 ${sug}건` : ""}`, url: "./?v=ai", tag: "pilot-pm" }).catch(() => 0);
+          const done = (r.learn || []).filter((l: Any) => !l.skipped);
+          const ACT: Record<string, string> = { tune: "숫자 조정", switch: "전략 바꿈", switch_on: "전략 바꿔 다시 켬", on: "다시 켬", off: "끔" };
+          if (done.length) await notify(admin, owner, "learn", { title: `🧠 자가학습 · ${done.length}건 바꿨어요`, body: done.map((l: Any) => `${l.name}: ${ACT[l.act] || l.act}${l.to && l.act !== "off" ? ` → ${STRATS[l.to.strategy as keyof typeof STRATS]?.name || l.to.strategy}` : ""}`).join("\n") + "\nAI 부서에서 되돌릴 수 있어요", url: "./?v=ai", tag: "pilot-learn" }).catch(() => 0);
         }
         return json({ ok: true, id: r.id });
       }

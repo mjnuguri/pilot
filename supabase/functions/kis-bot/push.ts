@@ -1,11 +1,11 @@
 // Pilot 알림 (웹 푸시) — 앱이 닫혀 있어도 폰으로 와요
 // 비밀값(공용): VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY
-// 종류: orders(자동 주문), fails(주문 실패), meetings(아침 회의·저녁 복기), errors(봇 오류, 하루 한 번)
+// 종류: orders(자동 주문), fails(주문 실패), meetings(아침 회의·저녁 복기), learn(자가학습 변경), errors(봇 오류, 하루 한 번)
 import webpush from "npm:web-push@3.6.7";
 
 // deno-lint-ignore no-explicit-any
 type Any = any;
-export type Kind = "orders" | "fails" | "meetings" | "errors" | "test";
+export type Kind = "orders" | "fails" | "meetings" | "learn" | "errors" | "test";
 export type Msg = { title: string; body: string; url?: string; tag?: string };
 
 let ready = false;
