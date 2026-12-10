@@ -1,6 +1,6 @@
 // Pilot — 국내·미국주식 모의투자 자동매매 연구실
 // 전략 엔진은 서버 봇과 같은 파일(supabase/functions/kis-bot/strategies.js)을 써요.
-import { STRATS, GROUPS, COST, backtest, defaults } from "./supabase/functions/kis-bot/strategies.js?v=6";
+import { STRATS, GROUPS, COST, backtest, defaults } from "./supabase/functions/kis-bot/strategies.js?v=7";
 
 const $ = s => document.querySelector(s);
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));

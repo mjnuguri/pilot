@@ -379,6 +379,246 @@ Object.assign(STRATS, {
   },
 });
 
+
+// ---------- 전략 10개 더 (성격이 다른 것만) ----------
+const arrSma = (arr, i, n) => { if (i - n + 1 < 0) return null; let t = 0; for (let k = i - n + 1; k <= i; k++) { if (arr[k] == null) return null; t += arr[k]; } return t / n; };
+// 슈퍼트렌드: ATR로 만든 추세선 위/아래
+const superT = (bars, n, m) => memo(bars, `st${n}/${m}`, () => {
+  const A = atr(bars, n), up = [], dn = [], dir = [];
+  bars.forEach((b, i) => {
+    const mid = (b.h + b.l) / 2, bu = mid + m * A[i], bl = mid - m * A[i];
+    if (!i) { up.push(bu); dn.push(bl); dir.push(1); return; }
+    const pc = bars[i - 1].c;
+    up.push(bu < up[i - 1] || pc > up[i - 1] ? bu : up[i - 1]);
+    dn.push(bl > dn[i - 1] || pc < dn[i - 1] ? bl : dn[i - 1]);
+    const d0 = dir[i - 1];
+    dir.push(d0 === 1 ? (b.c < dn[i] ? -1 : 1) : (b.c > up[i] ? 1 : -1));
+  });
+  return { dir, line: dir.map((d, i) => d === 1 ? dn[i] : up[i]) };
+});
+// DMI·ADX (와일더 방식)
+const dmi = (bars, n) => memo(bars, `dmi${n}`, () => {
+  const P = [], M = [], X = [];
+  let tr = 0, pd = 0, md = 0, adx = 0;
+  bars.forEach((b, i) => {
+    if (!i) { P.push(null); M.push(null); X.push(null); return; }
+    const y = bars[i - 1], u = b.h - y.h, d = y.l - b.l;
+    const t = Math.max(b.h - b.l, Math.abs(b.h - y.c), Math.abs(b.l - y.c));
+    const p1 = u > d && u > 0 ? u : 0, m1 = d > u && d > 0 ? d : 0;
+    if (i <= n) { tr += t; pd += p1; md += m1; } else { tr = tr - tr / n + t; pd = pd - pd / n + p1; md = md - md / n + m1; }
+    if (i < n) { P.push(null); M.push(null); X.push(null); return; }
+    const pi = tr ? 100 * pd / tr : 0, mi = tr ? 100 * md / tr : 0, dx = pi + mi ? 100 * Math.abs(pi - mi) / (pi + mi) : 0;
+    adx = i < 2 * n ? (adx * (i - n) + dx) / (i - n + 1) : (adx * (n - 1) + dx) / n;
+    P.push(pi); M.push(mi); X.push(i >= 2 * n - 1 ? adx : null);
+  });
+  return { P, M, X };
+});
+// 파라볼릭 SAR
+const psarA = (bars, af0, afMax) => memo(bars, `sar${af0}/${afMax}`, () => {
+  const sar = [], up = [];
+  let isUp = true, af = af0, ep = bars[0].h, s0 = bars[0].l;
+  bars.forEach((b, i) => {
+    if (!i) { sar.push(s0); up.push(true); return; }
+    let s1 = s0 + af * (ep - s0);
+    if (isUp) {
+      s1 = Math.min(s1, bars[i - 1].l, i > 1 ? bars[i - 2].l : bars[i - 1].l);
+      if (b.l < s1) { isUp = false; s1 = ep; ep = b.l; af = af0; }
+      else if (b.h > ep) { ep = b.h; af = Math.min(afMax, af + af0); }
+    } else {
+      s1 = Math.max(s1, bars[i - 1].h, i > 1 ? bars[i - 2].h : bars[i - 1].h);
+      if (b.h > s1) { isUp = true; s1 = ep; ep = b.h; af = af0; }
+      else if (b.l < ep) { ep = b.l; af = Math.min(afMax, af + af0); }
+    }
+    s0 = s1; sar.push(s1); up.push(isUp);
+  });
+  return { sar, up };
+});
+const mid = (bars, a, b) => (hiN(bars, a, b, "h") + loN(bars, a, b, "l")) / 2;
+const bbw = (bars, n, k) => memo(bars, `bbw${n}/${k}`, () => bars.map((_, i) => { const m = sma(bars, i, n); return m ? 2 * k * stdev(bars, i, n) / m : null; }));
+const obvA = bars => memo(bars, "obv", () => { const o = []; bars.forEach((b, i) => o.push(i ? o[i - 1] + (b.c > bars[i - 1].c ? b.v : b.c < bars[i - 1].c ? -b.v : 0) : 0)); return o; });
+function mfi(bars, i, n) {
+  if (i - n < 0) return null;
+  let p = 0, q = 0;
+  for (let k = i - n + 1; k <= i; k++) { const t = (bars[k].h + bars[k].l + bars[k].c) / 3, t0 = (bars[k - 1].h + bars[k - 1].l + bars[k - 1].c) / 3, f = t * (bars[k].v || 0); if (t > t0) p += f; else if (t < t0) q += f; }
+  return p + q ? 100 * p / (p + q) : 50;
+}
+
+Object.assign(STRATS, {
+  // ── 추세 따라가기 ──
+  super: {
+    name: "슈퍼트렌드", when: "close", icon: "⤴", group: "trend",
+    desc: "가격의 출렁임(ATR)만큼 떨어진 곳에 추세선을 그려요. 종가가 선 위로 올라서면 사고, 선 아래로 깨지면 팔아요. 선이 가격을 따라 올라가서 이익을 지키며 따라가요.",
+    params: [
+      { k: "n", label: "ATR 기간 (일)", def: 10, min: 5, max: 30, step: 1 },
+      { k: "m", label: "선까지 거리 (ATR 배)", def: 3, min: 1, max: 5, step: 0.5 },
+    ],
+    need: P => num(P.n, 10) + 2,
+    decide(bars, i, pos, P) {
+      const T = superT(bars, num(P.n, 10), num(P.m, 3)), d0 = T.dir[i], d1 = T.dir[i - 1];
+      if (!pos && d1 === -1 && d0 === 1) return { act: "buy", price: bars[i].c, why: `슈퍼트렌드 위로 전환 (선 ${won(T.line[i])})` };
+      if (pos && d0 === -1) return { act: "sell", price: bars[i].c, why: `슈퍼트렌드 아래로 (선 ${won(T.line[i])} 이탈)` };
+      return null;
+    },
+  },
+  adx: {
+    name: "ADX 추세 강도", when: "close", icon: "⇗", group: "trend",
+    desc: "오르는 힘(+DI)이 내리는 힘(−DI)을 앞서고, 추세의 세기(ADX)가 기준보다 강할 때만 사요. 오르는 힘이 밀리면 팔아요. 옆으로 기는 장에서 헛매매를 줄여요.",
+    params: [
+      { k: "n", label: "기간 (일)", def: 14, min: 7, max: 30, step: 1 },
+      { k: "th", label: "추세가 이 값보다 강할 때만", def: 20, min: 10, max: 40, step: 1 },
+    ],
+    need: P => num(P.n, 14) * 2 + 1,
+    decide(bars, i, pos, P) {
+      const D = dmi(bars, num(P.n, 14)), th = num(P.th, 20), p = D.P[i], m = D.M[i], x = D.X[i];
+      if (p == null || x == null || D.P[i - 1] == null) return null;
+      if (!pos && p > m && x > th && (D.P[i - 1] <= D.M[i - 1] || D.X[i - 1] <= th)) return { act: "buy", price: bars[i].c, why: `+DI ${p.toFixed(0)} > −DI ${m.toFixed(0)}, ADX ${x.toFixed(0)}` };
+      if (pos && p < m) return { act: "sell", price: bars[i].c, why: `+DI ${p.toFixed(0)} < −DI ${m.toFixed(0)} (내리는 힘이 앞섬)` };
+      return null;
+    },
+  },
+  psar: {
+    name: "파라볼릭 SAR", when: "close", icon: "⋰", group: "trend",
+    desc: "가격 아래(또는 위)에 점을 찍어 따라가다가, 가격이 점을 넘어서면 방향이 바뀐 것으로 봐요. 위로 바뀌면 사고 아래로 바뀌면 팔아요. 오래 갈수록 점이 빠르게 따라붙어요.",
+    params: [
+      { k: "af", label: "가속 시작값", def: 0.02, min: 0.01, max: 0.05, step: 0.01 },
+      { k: "max", label: "가속 최대값", def: 0.2, min: 0.1, max: 0.4, step: 0.05 },
+    ],
+    need: () => 5,
+    decide(bars, i, pos, P) {
+      const S = psarA(bars, num(P.af, 0.02), num(P.max, 0.2));
+      if (!pos && S.up[i] && !S.up[i - 1]) return { act: "buy", price: bars[i].c, why: `SAR 위로 전환 (점 ${won(S.sar[i])})` };
+      if (pos && !S.up[i]) return { act: "sell", price: bars[i].c, why: `SAR 아래로 전환 (점 ${won(S.sar[i])})` };
+      return null;
+    },
+  },
+  ichi: {
+    name: "일목균형표 구름 돌파", when: "close", icon: "☁", group: "trend",
+    desc: "가격이 구름(과거 고가·저가로 만든 띠) 위로 올라서고 전환선이 기준선 위일 때 사요. 기준선 아래로 내려가면 팔아요.",
+    params: [
+      { k: "t", label: "전환선 (일)", def: 9, min: 5, max: 20, step: 1 },
+      { k: "k", label: "기준선 (일)", def: 26, min: 15, max: 60, step: 1 },
+    ],
+    need: P => num(P.k, 26) * 3 + 1,
+    decide(bars, i, pos, P) {
+      const t = num(P.t, 9), k = num(P.k, 26), b = k * 2, c = bars[i].c, j = i - k;
+      const ten = mid(bars, i - t + 1, i), kij = mid(bars, i - k + 1, i);
+      const cloud = (x) => Math.max((mid(bars, x - t + 1, x) + mid(bars, x - k + 1, x)) / 2, mid(bars, x - b + 1, x));
+      const top = cloud(j), top1 = cloud(j - 1);
+      if (!pos && c > top && ten > kij && bars[i - 1].c <= top1) return { act: "buy", price: c, why: `구름 윗선 ${won(top)} 돌파, 전환선 > 기준선` };
+      if (pos && c < kij) return { act: "sell", price: c, why: `기준선 ${won(kij)} 아래로` };
+      return null;
+    },
+  },
+  // ── 돌파 ──
+  nr7: {
+    name: "좁은 하루 뒤 돌파 (NR7)", when: "close", icon: "⇥", group: "break",
+    desc: "최근 N일 중 하루 등락폭이 가장 좁았던 다음 날, 그 날의 고가를 넘어 마치면 사요. 조용하다가 터지는 움직임을 노려요. 전날 저가를 깨거나 정한 날수가 지나면 팔아요.",
+    params: [
+      { k: "n", label: "비교 기간 (일)", def: 7, min: 4, max: 20, step: 1 },
+      { k: "hold", label: "최대 보유 (일)", def: 5, min: 1, max: 20, step: 1 },
+    ],
+    need: P => num(P.n, 7) + 2,
+    decide(bars, i, pos, P) {
+      const n = num(P.n, 7), y = bars[i - 1], c = bars[i].c;
+      if (pos) {
+        if (c < y.l) return { act: "sell", price: c, why: `전날 저가 ${won(y.l)} 이탈` };
+        if (i - pos.i >= num(P.hold, 5)) return { act: "sell", price: c, why: `${num(P.hold, 5)}일 보유 끝` };
+        return null;
+      }
+      let narrow = true; for (let k = i - n; k < i - 1; k++) if (bars[k].h - bars[k].l <= y.h - y.l) { narrow = false; break; }
+      if (narrow && c > y.h) return { act: "buy", price: c, why: `${n}일 중 가장 좁던 어제 고가 ${won(y.h)} 돌파` };
+      return null;
+    },
+  },
+  squeeze: {
+    name: "볼린저 수축 뒤 돌파", when: "close", icon: "◇", group: "break",
+    desc: "볼린저 밴드 폭이 최근 몇 달 중 가장 좁아진(수축) 뒤, 가격이 위 밴드를 뚫으면 사요. 가운데 선 아래로 내려오면 팔아요.",
+    params: [
+      { k: "n", label: "밴드 기간 (일)", def: 20, min: 10, max: 40, step: 1 },
+      { k: "look", label: "수축 비교 기간 (일)", def: 120, min: 40, max: 250, step: 10 },
+    ],
+    need: P => num(P.n, 20) + num(P.look, 120),
+    decide(bars, i, pos, P) {
+      const n = num(P.n, 20), look = num(P.look, 120), m = sma(bars, i, n), sd = stdev(bars, i, n), c = bars[i].c;
+      if (m === null) return null;
+      if (pos) return c < m ? { act: "sell", price: c, why: `가운데 선 ${won(m)} 아래로` } : null;
+      const W = bbw(bars, n, 2); let lo = Infinity; for (let k = i - look; k < i - 5; k++) if (W[k] != null) lo = Math.min(lo, W[k]);
+      let sq = false; for (let k = i - 5; k < i; k++) if (W[k] != null && W[k] <= lo) sq = true;
+      if (sq && c > m + 2 * sd) return { act: "buy", price: c, why: `밴드 수축 뒤 위 밴드 ${won(m + 2 * sd)} 돌파` };
+      return null;
+    },
+  },
+  // ── 되돌림 ──
+  ibs: {
+    name: "아래 꼬리 마감 (IBS)", when: "close", icon: "⊥", group: "revert",
+    desc: "하루 범위에서 종가가 거의 바닥(IBS가 낮음)에 마친 날 사고, 꼭대기 근처에 마친 날 팔아요. 장기 평균 위(상승 추세)일 때만 사요. 하루이틀짜리 짧은 반등을 노려요.",
+    params: [
+      { k: "lo", label: "IBS가 이 값 아래면 사기 (0~1)", def: 0.2, min: 0.05, max: 0.4, step: 0.05 },
+      { k: "hi", label: "IBS가 이 값 위면 팔기 (0~1)", def: 0.8, min: 0.5, max: 0.95, step: 0.05 },
+      { k: "trend", label: "추세 확인: N일 평균 위일 때만 (0 = 안 씀)", def: 200, min: 0, max: 250, step: 10 },
+    ],
+    need: P => Math.max(2, num(P.trend, 200) + 1),
+    decide(bars, i, pos, P) {
+      const b = bars[i]; if (b.h <= b.l) return null;
+      const x = (b.c - b.l) / (b.h - b.l), t = num(P.trend, 200);
+      if (!pos) { if (t > 0) { const m = sma(bars, i, t); if (m === null || b.c < m) return null; } return x < num(P.lo, 0.2) ? { act: "buy", price: b.c, why: `IBS ${x.toFixed(2)} (바닥 근처 마감)` } : null; }
+      if (x > num(P.hi, 0.8)) return { act: "sell", price: b.c, why: `IBS ${x.toFixed(2)} (꼭대기 근처 마감)` };
+      return null;
+    },
+  },
+  mfi: {
+    name: "자금 흐름 지수 (MFI)", when: "close", icon: "₩", group: "revert",
+    desc: "RSI에 거래량을 더한 지표예요. 거래량을 실은 매도가 몰려 MFI가 낮으면 사고, 매수가 몰려 높으면 팔아요.",
+    params: [
+      { k: "n", label: "기간 (일)", def: 14, min: 5, max: 30, step: 1 },
+      { k: "lo", label: "이 값 아래면 사기", def: 20, min: 5, max: 40, step: 1 },
+      { k: "hi", label: "이 값 위면 팔기", def: 80, min: 60, max: 95, step: 1 },
+    ],
+    need: P => num(P.n, 14) + 1,
+    decide(bars, i, pos, P) {
+      const r = mfi(bars, i, num(P.n, 14)); if (r === null) return null;
+      if (!pos && r < num(P.lo, 20)) return { act: "buy", price: bars[i].c, why: `MFI ${r.toFixed(0)} (돈이 많이 빠짐)` };
+      if (pos && r > num(P.hi, 80)) return { act: "sell", price: bars[i].c, why: `MFI ${r.toFixed(0)} (돈이 많이 들어옴)` };
+      return null;
+    },
+  },
+  // ── 조합 ──
+  dip: {
+    name: "상승 추세 속 눌림목", when: "close", icon: "⌄", group: "combo",
+    desc: "장기 평균 위(상승 추세)인데 단기 평균보다 몇 % 아래로 밀렸을 때 사요. 단기 평균 위로 돌아오면 팔고, 장기 평균을 깨면 바로 팔아요.",
+    params: [
+      { k: "s", label: "단기 평균 (일)", def: 20, min: 5, max: 60, step: 1 },
+      { k: "l", label: "장기 평균 (일)", def: 120, min: 60, max: 250, step: 10 },
+      { k: "gap", label: "단기 평균보다 이만큼 아래면 사기 (%)", def: 3, min: 1, max: 15, step: 0.5 },
+    ],
+    need: P => num(P.l, 120) + 1,
+    decide(bars, i, pos, P) {
+      const ms = sma(bars, i, num(P.s, 20)), ml = sma(bars, i, num(P.l, 120)), c = bars[i].c, g = num(P.gap, 3) / 100;
+      if (ms === null || ml === null) return null;
+      if (!pos && c > ml && c < ms * (1 - g)) return { act: "buy", price: c, why: `${num(P.l, 120)}일 평균 위에서 ${num(P.s, 20)}일 평균보다 ${(100 * (1 - c / ms)).toFixed(1)}% 아래` };
+      if (pos && c < ml) return { act: "sell", price: c, why: `${num(P.l, 120)}일 평균 ${won(ml)} 이탈` };
+      if (pos && c > ms) return { act: "sell", price: c, why: `${num(P.s, 20)}일 평균 ${won(ms)} 회복` };
+      return null;
+    },
+  },
+  obv: {
+    name: "거래량 누적 (OBV) 추세", when: "close", icon: "≣", group: "combo",
+    desc: "오른 날 거래량은 더하고 내린 날은 빼서 쌓은 OBV가 자기 평균 위로 올라서고, 가격도 평균선 위일 때 사요. OBV가 평균 아래로 내려가면 팔아요. 돈이 먼저 움직이는 걸 따라가요.",
+    params: [
+      { k: "n", label: "OBV 평균 (일)", def: 20, min: 5, max: 60, step: 1 },
+      { k: "ma", label: "가격 평균선 (일)", def: 60, min: 10, max: 200, step: 5 },
+    ],
+    need: P => Math.max(num(P.n, 20), num(P.ma, 60)) + 1,
+    decide(bars, i, pos, P) {
+      const O = obvA(bars), n = num(P.n, 20), a0 = arrSma(O, i, n), a1 = arrSma(O, i - 1, n), m = sma(bars, i, num(P.ma, 60));
+      if (a0 === null || a1 === null || m === null) return null;
+      if (!pos && O[i - 1] <= a1 && O[i] > a0 && bars[i].c > m) return { act: "buy", price: bars[i].c, why: `OBV가 ${n}일 평균 위로, 가격도 ${num(P.ma, 60)}일선 위` };
+      if (pos && O[i] < a0) return { act: "sell", price: bars[i].c, why: `OBV가 ${n}일 평균 아래로 (돈이 빠짐)` };
+      return null;
+    },
+  },
+});
+
 export const GROUPS = [["trend", "추세 따라가기"], ["break", "돌파"], ["revert", "되돌림 (떨어지면 사기)"], ["combo", "조합 (두 조건 함께)"]];
 
 export const defaults = id => Object.fromEntries((STRATS[id]?.params || []).map(p => [p.k, p.def]));
@@ -478,6 +718,16 @@ export const GRID = {
   ma_vol: { s: [3, 5, 10], l: [20, 60], k: [1.2, 1.5, 2] },
   macd_rsi: { rmax: [50, 60, 70], rout: [70, 75, 80] },
   dc_trend: { n: [10, 20, 40], m: [5, 10, 20], t: [60, 120] },
+  super: { n: [7, 10, 14, 20], m: [2, 2.5, 3, 4] },
+  adx: { n: [10, 14, 20], th: [15, 20, 25, 30] },
+  psar: { af: [0.01, 0.02, 0.03], max: [0.1, 0.2, 0.3] },
+  ichi: { t: [7, 9, 12], k: [22, 26, 34] },
+  nr7: { n: [4, 7, 10], hold: [2, 5, 10] },
+  squeeze: { n: [15, 20, 30], look: [60, 120, 200] },
+  ibs: { lo: [0.1, 0.2, 0.3], hi: [0.7, 0.8], trend: [0, 100, 200] },
+  mfi: { n: [10, 14, 20], lo: [15, 20, 30], hi: [70, 80, 85] },
+  dip: { s: [10, 20], l: [60, 120, 200], gap: [2, 3, 5, 8] },
+  obv: { n: [10, 20, 40], ma: [20, 60, 120] },
 };
 function combos(g) {
   return Object.entries(g).reduce((acc, [k, vs]) => acc.flatMap(a => vs.map(v => ({ ...a, [k]: v }))), [{}]);
