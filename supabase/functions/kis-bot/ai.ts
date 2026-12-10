@@ -2,13 +2,13 @@
 // 부서 5곳이 각자 데이터를 보고 보고서를 쓰면, 운용위원회가 종목마다 '진행/보류'를 정해요.
 // AI는 주문을 직접 내지 않아요. 봇은 설정에서 켠 경우에만 '보류' 종목의 매수를 건너뛰어요.
 // 비밀값: ZAI_API_KEY (다른 앱과 공용 GLM 키), 선택: ZAI_MODEL_CHAT(기본 glm-5.3-flash)
-import { STRATS, backtest, indicators, optimize, learnPlan } from "./strategies.js";
+import { STRATS, backtest, indicators, optimize, learnPlan, COST } from "./strategies.js";
 
 // deno-lint-ignore no-explicit-any
 type Any = any;
 type Bar = { d: string; o: number; h: number; l: number; c: number; v: number };
 export type Ctx = {
-  admin: Any; configured: () => boolean; kisBalance: () => Promise<Any>;
+  admin: Any; configured: () => boolean; kisBalance: () => Promise<Any>; usBalance: () => Promise<Any>;
   yahooDaily: (code: string, range: string, mkt?: string) => Promise<Bar[]>;
   yahooIndex: (sym: string) => Promise<Bar[]>;
   seoul: () => { day: string; min: number; wd: string };
@@ -66,7 +66,7 @@ export type Test = { rules: Any[]; set: Any };
 export async function morning(ctx: Ctx, owner: string, manual: boolean, test?: Test) {
   const { admin } = ctx;
   const now = ctx.seoul();
-  const rules = test ? test.rules : (await admin.from("pilot_rules").select("*").eq("user_id", owner).eq("active", true)).data;
+  const rules = (test ? test.rules : (await admin.from("pilot_rules").select("*").eq("user_id", owner).eq("active", true)).data || []).filter((r: Any) => r.mkt !== "US");   // 아침 회의는 국내장만
   const set = test ? test.set : (await admin.from("pilot_settings").select("*").eq("user_id", owner).maybeSingle()).data;
   const R: Any[] = [];
   const seen = new Set<string>();
@@ -160,21 +160,23 @@ export async function evening(ctx: Ctx, owner: string, manual: boolean, test?: T
   const { data: eq } = await q(() => admin.from("pilot_equity").select("*").eq("user_id", owner).order("day", { ascending: false }).limit(2));
   const { data: am } = await q(() => admin.from("pilot_ai").select("summary,verdicts").eq("user_id", owner).eq("day", now.day).eq("kind", "morning").order("at", { ascending: false }).limit(1).maybeSingle());
   const bal = !test && ctx.configured() ? await ctx.kisBalance().catch(() => null) : null;
-  const risk = { sl: +set?.stop_loss || 0, tp: +set?.take_profit || 0 };
+  const risk0 = { sl: +set?.stop_loss || 0, tp: +set?.take_profit || 0 };
 
   // 전략 튜닝 (3년 일봉: 앞 70%로 고르고 뒤 30%로 검증) + 자동 자가학습
   const seen = new Set<string>();
   const tuning: Any[] = [], learn: Any[] = [];
   const auto = !!set?.auto_learn, maxN = Math.max(0, Math.min(10, Number(set?.learn_max ?? 3)));
   const held = new Set((bal?.holdings || []).map((h: Any) => h.code));
+  if (!test && ctx.configured() && (rules || []).some((r: Any) => r.mkt === "US")) ((await ctx.usBalance().catch(() => null))?.holdings || []).forEach((h: Any) => held.add(h.code));
   const { data: recent } = await q(() => admin.from("pilot_learn").select("rule_id").eq("user_id", owner).eq("undone", false).gte("at", new Date(Date.now() - 7 * 864e5).toISOString()));
   const cool = new Set((recent || []).map((x: Any) => x.rule_id));
   let changed = 0;
   for (const r of (rules || [])) {
     if (seen.has(r.code) || seen.size >= 10) continue; seen.add(r.code);
     try {
-      const bars = await ctx.yahooDaily(r.code, "3y");
+      const bars = await ctx.yahooDaily(r.code, "3y", r.mkt);
       if (bars.length <= 250) continue;
+      const risk = { ...risk0, cost: COST[r.mkt === "US" ? "US" : "KR"] };
       if (r.active) { const o = optimize(r.strategy, r.params || {}, bars, risk); if (o) tuning.push({ rule: r.id, code: r.code, name: r.name, strategy: r.strategy, ...o }); }
       if (!auto) continue;
       const plan = learnPlan({ strategy: r.strategy, params: r.params }, bars, risk, { allowSwitch: set?.learn_switch !== false, active: r.active });

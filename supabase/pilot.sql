@@ -153,3 +153,10 @@ revoke all on public.pilot_learn from anon;
 grant select, update on public.pilot_learn to authenticated;
 grant select, insert, update, delete on public.pilot_learn to service_role;
 alter table public.pilot_ai add column if not exists learn jsonb;   -- 그날 자가학습이 바꾼 것
+
+-- ---------- 미국주식 ----------
+alter table public.pilot_rules add column if not exists mkt text not null default 'KR';    -- KR | US
+alter table public.pilot_rules add column if not exists excd text;                          -- 미국 거래소 NAS | NYS | AMS
+alter table public.pilot_orders add column if not exists mkt text not null default 'KR';   -- US면 가격은 달러, day는 뉴욕 날짜
+alter table public.pilot_settings add column if not exists us_on boolean not null default false;     -- 미국장 봇
+alter table public.pilot_settings add column if not exists us_budget numeric not null default 1000;  -- 1회 매수 금액 (달러)

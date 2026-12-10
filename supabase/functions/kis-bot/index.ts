@@ -4,7 +4,7 @@
 // 비밀값(Supabase Secrets): KIS_APP_KEY, KIS_APP_SECRET, KIS_ACCOUNT(모의계좌 "12345678-01"), PUSH_CRON_SECRET(공용)
 // 배포: npx supabase@2 functions deploy kis-bot --project-ref qydxvhydponohecpkfks --use-api --no-verify-jwt
 import { createClient } from "jsr:@supabase/supabase-js@2";
-import { decide, STRATS } from "./strategies.js";
+import { decide, STRATS, COST } from "./strategies.js";
 import { morning, evening, type Ctx } from "./ai.ts";
 import { notify, probe } from "./push.ts";
 
@@ -27,6 +27,13 @@ function seoul(d = new Date()) {
   new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", weekday: "short", hourCycle: "h23" }).formatToParts(d).forEach(x => p[x.type] = x.value);
   return { day: `${p.year}-${p.month}-${p.day}`, ymd: `${p.year}${p.month}${p.day}`, min: Number(p.hour) * 60 + Number(p.minute), wd: p.weekday };
 }
+// 뉴욕 시간 (미국장: 평일 09:30~16:00, 서머타임 자동)
+function ny(d = new Date()) {
+  const p: Record<string, string> = {};
+  new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", weekday: "short", hourCycle: "h23" }).formatToParts(d).forEach(x => p[x.type] = x.value);
+  return { day: `${p.year}-${p.month}-${p.day}`, min: Number(p.hour) * 60 + Number(p.minute), wd: p.weekday };
+}
+const isUS = (code: string, mkt?: string) => mkt === "US" || (/^[A-Z][A-Z.\-]{0,9}$/.test(code) && !/\d/.test(code));
 const ymdShift = (days: number) => seoul(new Date(Date.now() + days * 864e5)).ymd;
 const dash = (s: string) => `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
 
@@ -96,8 +103,74 @@ async function kisOrder(code: string, side: "buy" | "sell", qty: number, price =
   return { odno: j.output?.ODNO || "", msg: j.msg1 || "" };
 }
 
+// ---------- 한국투자증권 · 미국주식 (모의투자는 지정가만 돼요) ----------
+const EX_ORD: Record<string, string> = { NAS: "NASD", NYS: "NYSE", AMS: "AMEX" };
+const r2 = (x: number) => Math.round(x * 100) / 100;
+async function usPrice(sym: string, excd: string) {
+  const j = await kis("/uapi/overseas-price/v1/quotations/price", "HHDFS00000300", { params: { AUTH: "", EXCD: excd || "NAS", SYMB: sym } });
+  const o = j.output || {};
+  if (!(+o.last > 0)) throw new Error("미국 시세가 비어 있어요");
+  return { code: sym, price: +o.last, chg: +o.rate / 100, base: +o.base, vol: +o.tvol, src: "kis" };
+}
+async function usCash(): Promise<number | null> {
+  try {
+    const j = await kis("/uapi/overseas-stock/v1/trading/inquire-psamount", "VTTS3007R", { params: { CANO, ACNT_PRDT_CD: PRDT, OVRS_EXCG_CD: "NASD", OVRS_ORD_UNPR: "1", ITEM_CD: "AAPL" } });
+    const o = j.output || {};
+    const v = Number(o.ord_psbl_frcr_amt ?? o.ovrs_ord_psbl_amt);
+    return isFinite(v) ? v : null;
+  } catch { return null; }
+}
+async function usBalance() {
+  const seen = new Map<string, Any>();
+  let pl = 0, buy = 0, err = "";
+  for (const ex of ["NASD", "NYSE", "AMEX"]) {
+    try {
+      const j = await kis("/uapi/overseas-stock/v1/trading/inquire-balance", "VTTS3012R", { params: { CANO, ACNT_PRDT_CD: PRDT, OVRS_EXCG_CD: ex, TR_CRCY_CD: "USD", CTX_AREA_FK200: "", CTX_AREA_NK200: "" } });
+      for (const x of (j.output1 || [])) {
+        if (!(Number(x.ovrs_cblc_qty) > 0) || seen.has(x.ovrs_pdno)) continue;
+        const exc = String(x.ovrs_excg_cd || ex);
+        seen.set(x.ovrs_pdno, { code: x.ovrs_pdno, name: x.ovrs_item_name, qty: +x.ovrs_cblc_qty, avg: +x.pchs_avg_pric, price: +x.now_pric2, value: +x.ovrs_stck_evlu_amt, pl: +x.frcr_evlu_pfls_amt, rate: +x.evlu_pfls_rt / 100, excd: exc.startsWith("NAS") ? "NAS" : exc.startsWith("NYS") ? "NYS" : "AMS" });
+      }
+    } catch (e) { err = String((e as Error).message || e); }
+  }
+  const holdings = [...seen.values()];
+  holdings.forEach(h => { pl += h.pl; buy += h.avg * h.qty; });
+  if (!holdings.length && err) throw new Error(err);
+  const stock = holdings.reduce((a, h) => a + h.value, 0), cash = await usCash();
+  return { holdings, stock, pl, buy, cash, total: cash == null ? null : cash + stock };
+}
+async function usOrder(sym: string, excd: string, side: "buy" | "sell", qty: number, price: number) {
+  const j = await kis("/uapi/overseas-stock/v1/trading/order", side === "buy" ? "VTTT1002U" : "VTTT1001U", { body: {
+    CANO, ACNT_PRDT_CD: PRDT, OVRS_EXCG_CD: EX_ORD[excd] || "NASD", PDNO: sym, ORD_QTY: String(qty), OVRS_ORD_UNPR: price.toFixed(2), ORD_SVR_DVSN_CD: "0", ORD_DVSN: "00",
+  } });
+  return { odno: j.output?.ODNO || "", msg: j.msg1 || "" };
+}
+// 시장가 대신 '바로 체결될 만한 지정가' (사기 +0.5%, 팔기 -0.5%)
+const usLimit = (side: "buy" | "sell", p: number) => r2(side === "buy" ? p * 1.005 : p * 0.995);
+
 // ---------- Yahoo (키 없이 백테스트용 일봉) ----------
+const EXMAP: Record<string, string> = { NMS: "NAS", NGM: "NAS", NCM: "NAS", NAS: "NAS", NASDAQ: "NAS", NYQ: "NYS", NYS: "NYS", NYSE: "NYS", PCX: "AMS", ASE: "AMS", AMEX: "AMS", BTS: "AMS", NYSEARCA: "AMS" };
+async function yahooUS(sym: string, range: string): Promise<{ bars: Bar[]; excd: string | null; name: string | null }> {
+  for (const host of ["query1", "query2"]) {
+    const r = await fetch(`https://${host}.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym.replace(".", "-"))}?range=${range}&interval=1d&includePrePost=false`, { headers: { "User-Agent": "Mozilla/5.0" } }).catch(() => null);
+    if (!r || !r.ok) continue;
+    const d: Any = (await r.json().catch(() => null))?.chart?.result?.[0];
+    if (!d) return { bars: [], excd: null, name: null };
+    if (d.meta?.currency && d.meta.currency !== "USD") return { bars: [], excd: null, name: null };
+    const q = d.indicators?.quote?.[0] || {}, t: number[] = d.timestamp || [];
+    const m = new Map<string, Bar>();
+    t.forEach((ts, i) => {
+      const o = q.open?.[i], h = q.high?.[i], l = q.low?.[i], c = q.close?.[i];
+      if ([o, h, l, c].some(x => x == null || !(x > 0))) return;
+      const day = ny(new Date(ts * 1000)).day;
+      m.set(day, { d: day, o: r2(o), h: r2(h), l: r2(l), c: r2(c), v: q.volume?.[i] || 0 });
+    });
+    return { bars: [...m.values()], excd: EXMAP[String(d.meta?.exchangeName || "").toUpperCase()] || null, name: d.meta?.longName || d.meta?.shortName || null };
+  }
+  return { bars: [], excd: null, name: null };
+}
 async function yahooDaily(code: string, range: string, mkt?: string): Promise<Bar[]> {
+  if (isUS(code, mkt)) return (await yahooUS(code, range)).bars;
   const tries = mkt === "KQ" ? [".KQ", ".KS"] : [".KS", ".KQ"];
   let best: Bar[] = [];
   for (const suf of tries) {
@@ -136,10 +209,11 @@ async function yahooIndex(sym: string): Promise<Bar[]> {
   }
   return [];
 }
-const ctx = (): Ctx => ({ admin, configured, kisBalance, yahooDaily, yahooIndex, seoul });
+const ctx = (): Ctx => ({ admin, configured, kisBalance, usBalance, yahooDaily, yahooIndex, seoul });
 
 // ---------- 봇 ----------
 const won = (x: number) => Math.round(x).toLocaleString("ko-KR");
+const usd = (x: number) => x.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 async function runBot(dry: boolean) {
   const owner: string | null = (await kvGet("owner"))?.id || null;
   if (!owner) return { skipped: "주인 계정이 아직 없어요" };
@@ -154,9 +228,9 @@ async function runBot(dry: boolean) {
 
   const bal = await kisBalance();
   const hold = new Map(bal.holdings.map((h: Any) => [h.code, h]));
-  const { data: rules } = await admin.from("pilot_rules").select("*").eq("user_id", owner).eq("active", true);
-  const { data: today } = await admin.from("pilot_orders").select("code,side,kind,ok").eq("user_id", owner).eq("day", now.day);
-  const { data: buys } = await admin.from("pilot_orders").select("code,day").eq("user_id", owner).eq("side", "buy").eq("ok", true).order("at", { ascending: false }).limit(200);
+  const { data: rules } = await admin.from("pilot_rules").select("*").eq("user_id", owner).eq("active", true).eq("mkt", "KR");
+  const { data: today } = await admin.from("pilot_orders").select("code,side,kind,ok").eq("user_id", owner).eq("day", now.day).eq("mkt", "KR");
+  const { data: buys } = await admin.from("pilot_orders").select("code,day").eq("user_id", owner).eq("side", "buy").eq("ok", true).eq("mkt", "KR").order("at", { ascending: false }).limit(200);
   let autoN = (today || []).filter((o: Any) => o.kind === "auto" && o.ok).length;
   let cash = bal.orderable, nHold = hold.size;
   const done = new Set((today || []).filter((o: Any) => o.ok).map((o: Any) => `${o.code}:${o.side}`));
@@ -223,6 +297,85 @@ async function runBot(dry: boolean) {
   }
   return res;
 }
+// ---------- 미국장 봇 (뉴욕 평일 09:30~16:00, 5분마다) ----------
+async function runUS(dry: boolean) {
+  const owner: string | null = (await kvGet("owner"))?.id || null;
+  if (!owner) return { skipped: "주인 계정이 아직 없어요" };
+  const { data: set } = await admin.from("pilot_settings").select("*").eq("user_id", owner).maybeSingle();
+  if (!set) return { skipped: "설정이 아직 없어요" };
+  if (!dry && !set.us_on) return { skipped: "미국장 봇이 꺼져 있어요" };
+  if (!configured()) return { skipped: "증권사 키가 아직 없어요" };
+  const now = ny();
+  const open = !["Sat", "Sun"].includes(now.wd) && now.min >= 9 * 60 + 30 && now.min < 16 * 60;
+  if (!dry && !open) return { skipped: "미국장 시간이 아니에요" };
+  const closeOnly = dry || now.min >= 15 * 60 + 30;   // 종가 전략은 마감 30분 전부터
+  const { data: rules } = await admin.from("pilot_rules").select("*").eq("user_id", owner).eq("active", true).eq("mkt", "US");
+  if (!rules?.length) return { skipped: "켜 둔 미국 규칙이 없어요" };
+  const bal = await usBalance();
+  const hold = new Map(bal.holdings.map((h: Any) => [h.code, h]));
+  const { data: today } = await admin.from("pilot_orders").select("code,side,kind,ok").eq("user_id", owner).eq("day", now.day).eq("mkt", "US");
+  const { data: buys } = await admin.from("pilot_orders").select("code,day").eq("user_id", owner).eq("side", "buy").eq("ok", true).eq("mkt", "US").order("at", { ascending: false }).limit(200);
+  let autoN = (today || []).filter((o: Any) => o.kind === "auto" && o.ok).length;
+  let cash = bal.cash ?? Infinity, nHold = hold.size;
+  const done = new Set((today || []).filter((o: Any) => o.ok).map((o: Any) => `${o.code}:${o.side}`));
+  const out: Any[] = [], seen = new Set<string>();
+  const budget = +set.us_budget || 1000;
+  for (const r of rules) {
+    if (seen.has(r.code)) { out.push({ code: r.code, name: r.name, note: "같은 종목 규칙이 여러 개면 첫 번째만 써요" }); continue; }
+    seen.add(r.code);
+    const row: Any = { code: r.code, name: r.name, mkt: "US", strategy: STRATS[r.strategy as keyof typeof STRATS]?.name || r.strategy };
+    try {
+      const y = await yahooUS(r.code, "1y");
+      const bars = y.bars;
+      if (!bars.length) { out.push({ ...row, note: "시세가 없어요" }); continue; }
+      const excd = r.excd || y.excd || "NAS";
+      const i = bars.length - 1;
+      if (!dry && bars[i].d !== now.day) { out.push({ ...row, note: "오늘 거래가 아직 없어요 (휴장일일 수 있어요)" }); continue; }
+      let px = bars[i].c;
+      try { px = (await usPrice(r.code, excd)).price; bars[i] = { ...bars[i], c: px, h: Math.max(bars[i].h, px), l: Math.min(bars[i].l, px) }; } catch { /* 야후 값 그대로 */ }
+      row.price = px; row.bar = bars[i].d;
+      const h: Any = hold.get(r.code);
+      let pos = null;
+      if (h) {
+        const b = (buys || []).find((x: Any) => x.code === r.code);
+        let pi = i - 1;
+        if (b) { for (let k = i; k >= 0; k--) if (bars[k].d <= b.day) { pi = k; break; } }
+        pos = { i: pi, price: h.avg }; row.holding = h.qty;
+      }
+      const d = decide(r.strategy, r.params || {}, bars, i, pos, { sl: +set.stop_loss, tp: +set.take_profit }, closeOnly);
+      if (!d) { out.push({ ...row, note: pos ? "보유 유지" : "신호 없음" }); continue; }
+      row.act = d.act; row.why = d.why;
+      const rr = { ...r, excd };
+      if (d.act === "buy") {
+        if (done.has(`${r.code}:buy`)) { out.push({ ...row, note: "오늘 이미 샀어요" }); continue; }
+        if (nHold >= set.max_positions) { out.push({ ...row, note: `미국 보유 종목이 최대(${set.max_positions}개)예요` }); continue; }
+        if (autoN >= set.max_orders) { out.push({ ...row, note: `오늘 미국 자동 주문 한도(${set.max_orders}건)를 다 썼어요` }); continue; }
+        const lim = usLimit("buy", px), qty = Math.floor(budget / lim);
+        if (qty < 1) { out.push({ ...row, note: `1회 매수 금액($${usd(budget)})으로 1주도 못 사요` }); continue; }
+        if (qty * lim * 1.003 > cash) { out.push({ ...row, note: "달러 주문 가능 금액이 부족해요" }); continue; }
+        row.qty = qty;
+        if (dry) { out.push({ ...row, note: `살 거예요 (지정가 $${lim}, 점검만 함)` }); continue; }
+        const o = await place(owner, rr, "buy", qty, px, d.why, "auto", lim);
+        out.push({ ...row, ok: o.ok, note: o.ok ? `지정가 $${lim} 매수 주문 (${o.odno})` : o.msg });
+        if (o.ok) { autoN++; nHold++; cash -= qty * lim; done.add(`${r.code}:buy`); }
+      } else {
+        if (!h) { out.push({ ...row, note: "보유하지 않아서 팔 게 없어요" }); continue; }
+        if (done.has(`${r.code}:sell`)) { out.push({ ...row, note: "오늘 이미 팔았어요" }); continue; }
+        const lim = usLimit("sell", px);
+        row.qty = h.qty;
+        if (dry) { out.push({ ...row, note: `팔 거예요 (지정가 $${lim}, 점검만 함)` }); continue; }
+        const o = await place(owner, { ...rr, excd: h.excd || excd }, "sell", h.qty, px, d.why, "auto", lim);
+        out.push({ ...row, ok: o.ok, note: o.ok ? `지정가 $${lim} 매도 주문 (${o.odno})` : o.msg });
+        if (o.ok) { autoN++; done.add(`${r.code}:sell`); }
+      }
+    } catch (e) { out.push({ ...row, note: "오류: " + String((e as Error).message || e).slice(0, 160) }); }
+  }
+  const res = { at: new Date().toISOString(), dry, closeOnly, mkt: "US", items: out };
+  const errs = out.filter(x => String(x.note || "").startsWith("오류:"));
+  if (!dry && errs.length) await errOnce(owner, errs.map(x => `🇺🇸 ${x.name}: ${String(x.note).slice(4, 90)}`).join("\n"));
+  if (!dry) await kvSet("last_run_us", res);
+  return res;
+}
 // 봇 오류 알림은 하루 한 번만
 async function errOnce(owner: string, body: string) {
   const k = `err_push_${seoul().day}`;
@@ -232,12 +385,13 @@ async function errOnce(owner: string, body: string) {
 }
 async function place(user: string, r: Any, side: "buy" | "sell", qty: number, price: number, why: string, kind = "auto", limit = 0) {
   let ok = false, odno = "", msg = "";
-  try { const o = await kisOrder(r.code, side, qty, limit); ok = true; odno = o.odno; msg = o.msg; } catch (e) { msg = String((e as Error).message || e).slice(0, 200); }
-  await admin.from("pilot_orders").insert({ user_id: user, code: r.code, name: r.name, side, qty, price, kind, strategy: r.strategy || null, reason: why, ok, odno, msg, day: seoul().day });
+  const us = r.mkt === "US";
+  try { const o = us ? await usOrder(r.code, r.excd || "NAS", side, qty, limit) : await kisOrder(r.code, side, qty, limit); ok = true; odno = o.odno; msg = o.msg; } catch (e) { msg = String((e as Error).message || e).slice(0, 200); }
+  await admin.from("pilot_orders").insert({ user_id: user, code: r.code, name: r.name, side, qty, price: us ? (limit || price) : price, kind, strategy: r.strategy || null, reason: why, ok, odno, msg, mkt: us ? "US" : "KR", day: us ? ny().day : seoul().day });
   if (kind === "auto") {
-    const head = `${side === "buy" ? "🔴 매수" : "🔵 매도"} · ${r.name}`;
+    const head = `${side === "buy" ? "🔴 매수" : "🔵 매도"} · ${us ? "🇺🇸 " : ""}${r.name}`;
     await notify(admin, user, ok ? "orders" : "fails", ok
-      ? { title: `${head} ${qty}주`, body: `시장가 주문 접수 (약 ${won(qty * price)}원)\n${why}`, url: "./?v=home", tag: `ord-${r.code}-${side}` }
+      ? { title: `${head} ${qty}주`, body: `${us ? `지정가 $${limit.toFixed(2)} 주문 접수 (약 $${usd(qty * limit)})` : `시장가 주문 접수 (약 ${won(qty * price)}원)`}\n${why}`, url: "./?v=home", tag: `ord-${r.code}-${side}` }
       : { title: `⚠️ 주문 실패 · ${r.name}`, body: `${side === "buy" ? "매수" : "매도"} ${qty}주: ${msg}`, url: "./?v=orders", tag: `fail-${r.code}` }).catch(() => 0);
   }
   return { ok, odno, msg };
@@ -275,11 +429,17 @@ Deno.serve(async req => {
         }
         return json({ ok: true, id: r.id });
       }
+      if (cb.job === "us") return json(await runUS(false));
+      if (cb.job === "us_probe") {   // 시험: 미국 시세·종목 정보 (주문 없음)
+        const y = await yahooUS(String(cb.code || "AAPL"), "1y");
+        let kp: Any = null; if (configured()) { try { kp = await usPrice(String(cb.code || "AAPL"), y.excd || "NAS"); } catch (e) { kp = { error: String((e as Error).message) }; } }
+        return json({ n: y.bars.length, last: y.bars.at(-1), excd: y.excd, name: y.name, kis: kp, ny: ny() });
+      }
       return json(await runBot(false));
     } catch (e) {
       console.error(e);
       const owner: string | null = (await kvGet("owner").catch(() => null))?.id || null;
-      if (owner && !cb.job) await errOnce(owner, String((e as Error).message || e)).catch(() => {});
+      if (owner && (!cb.job || cb.job === "us")) await errOnce(owner, String((e as Error).message || e)).catch(() => {});
       return json({ error: String(e) }, 500);
     }
   }
@@ -288,8 +448,13 @@ Deno.serve(async req => {
   const op = String(b.op || "");
   // 백테스트용 일봉: 공개 시세라 로그인 없이도 돼요
   if (op === "bars") {
-    const code = String(b.code || ""); if (!/^[0-9A-Z]{6}$/.test(code)) return json({ error: "종목 코드가 이상해요" }, 400);
+    const code = String(b.code || "").toUpperCase();
     const range = ["1y", "2y", "3y", "5y", "10y"].includes(b.range) ? b.range : "3y";
+    if (b.mkt === "US") {
+      if (!/^[A-Z][A-Z.\-]{0,9}$/.test(code)) return json({ error: "미국 티커가 이상해요" }, 400);
+      try { const y = await yahooUS(code, range); return json(y); } catch (e) { return json({ error: String((e as Error).message || e) }, 502); }
+    }
+    if (!/^[0-9A-Z]{6}$/.test(code)) return json({ error: "종목 코드가 이상해요" }, 400);
     try { return json({ bars: await yahooDaily(code, range, b.mkt) }); } catch (e) { return json({ error: String((e as Error).message || e) }, 502); }
   }
   const jwt = (req.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "");
@@ -307,7 +472,10 @@ Deno.serve(async req => {
     if (op === "status") {
       const base = { configured: configured(), owner: owner ? owner === user.id : null, account: configured() ? `••••${CANO.slice(-4)}-${PRDT}` : null, last_run: owner === user.id ? await kvGet("last_run") : null, now: seoul() };
       if (!configured() || owner !== user.id) return json(base);
-      try { return json({ ...base, balance: await kisBalance() }); } catch (e) { return json({ ...base, error: String((e as Error).message || e) }); }
+      const out: Any = { ...base, last_run_us: await kvGet("last_run_us"), ny: ny() };
+      try { out.balance = await kisBalance(); } catch (e) { out.error = String((e as Error).message || e); }
+      if (b.us) { try { out.us = await usBalance(); } catch (e) { out.us_error = String((e as Error).message || e); } }
+      return json(out);
     }
     if (owner !== user.id) return json({ error: "이 계정은 봇 주인이 아니에요" }, 403);
     if (op === "push_test") {
@@ -322,10 +490,24 @@ Deno.serve(async req => {
     }
     if (!configured()) return json({ error: "증권사 키가 아직 없어요 (설정 안내를 봐 주세요)" }, 400);
     if (op === "quote") {
+      if (b.mkt === "US") {
+        const code = String(b.code || "").toUpperCase(), excd = ["NAS", "NYS", "AMS"].includes(b.excd) ? b.excd : "NAS";
+        try { return json({ quotes: [await usPrice(code, excd)] }); }
+        catch (e) { const y = await yahooUS(code, "1mo").catch(() => null); const L = y?.bars.at(-1), P = y?.bars.at(-2); return json({ quotes: L ? [{ code, price: L.c, chg: P ? L.c / P.c - 1 : 0, src: "yahoo", note: String((e as Error).message) }] : [{ code, error: String((e as Error).message) }] }); }
+      }
       const codes = (Array.isArray(b.codes) ? b.codes : []).map(String).filter((c: string) => /^[0-9A-Z]{6}$/.test(c)).slice(0, 10);
       const out = [];
       for (const c of codes) { try { out.push(await kisPrice(c)); } catch (e) { out.push({ code: c, error: String((e as Error).message) }); } }
       return json({ quotes: out });
+    }
+    if (op === "order" && b.mkt === "US") {
+      const code = String(b.code || "").toUpperCase(), side = b.side === "sell" ? "sell" : b.side === "buy" ? "buy" : null, qty = Math.floor(Number(b.qty));
+      const excd = ["NAS", "NYS", "AMS"].includes(b.excd) ? b.excd : "NAS";
+      let price = r2(Number(b.price) || 0);
+      if (!/^[A-Z][A-Z.\-]{0,9}$/.test(code) || !side || !(qty >= 1 && qty <= 100000) || price < 0) return json({ error: "주문 내용이 이상해요" }, 400);
+      let why = `지정가 $${price.toFixed(2)}`;
+      if (!price) { const q = await usPrice(code, excd); price = usLimit(side, q.price); why = `현재가 $${q.price} 근처 지정가 $${price.toFixed(2)}`; }
+      return json(await place(user.id, { code, name: String(b.name || code).slice(0, 40), strategy: null, mkt: "US", excd }, side, qty, price, why, "manual", price));
     }
     if (op === "order") {
       const code = String(b.code || ""), side = b.side === "sell" ? "sell" : b.side === "buy" ? "buy" : null, qty = Math.floor(Number(b.qty));
@@ -336,7 +518,7 @@ Deno.serve(async req => {
       const o = await place(user.id, { code, name: String(b.name || code).slice(0, 40), strategy: null }, side, qty, ref, price ? `지정가 ${won(price)}원` : "시장가", "manual", price);
       return json(o);
     }
-    if (op === "run") return json(await runBot(b.dry !== false));
+    if (op === "run") return json(b.mkt === "US" ? await runUS(b.dry !== false) : await runBot(b.dry !== false));
     return json({ error: "모르는 요청이에요" }, 400);
   } catch (e) {
     return json({ error: String((e as Error).message || e).slice(0, 300) }, 500);

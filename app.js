@@ -1,11 +1,14 @@
-// Pilot — 국내주식 모의투자 자동매매 연구실
+// Pilot — 국내·미국주식 모의투자 자동매매 연구실
 // 전략 엔진은 서버 봇과 같은 파일(supabase/functions/kis-bot/strategies.js)을 써요.
-import { STRATS, GROUPS, backtest, defaults } from "./supabase/functions/kis-bot/strategies.js?v=4";
+import { STRATS, GROUPS, COST, backtest, defaults } from "./supabase/functions/kis-bot/strategies.js?v=6";
 
 const $ = s => document.querySelector(s);
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const won = x => x == null || isNaN(x) ? "-" : Math.round(x).toLocaleString("ko-KR");
 const pct = (x, d = 1) => x == null || isNaN(x) ? "-" : `${x > 0 ? "+" : ""}${(x * 100).toFixed(d)}%`;
+const usd = x => x == null || isNaN(x) ? "-" : (+x).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const money = (x, mkt) => mkt === "US" ? `$${usd(x)}` : `${won(x)}원`;
+const priceOnly = (x, mkt) => mkt === "US" ? `$${usd(x)}` : won(x);
 const sign = x => x > 0 ? "up" : x < 0 ? "dn" : "";
 const CFG = window.MONEYBOOK_CONFIG || {};
 const sb = window.supabase.createClient(CFG.supabaseUrl, CFG.supabaseAnonKey, { auth: { persistSession: true, autoRefreshToken: true } });
@@ -15,13 +18,32 @@ const LS = { get: (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?
 const KRX = [];
 const POP = ["005930", "000660", "035420", "005380", "035720", "373220", "068270", "069500", "229200", "105560"];
 fetch("krx.json?v=1").then(r => r.json()).then(L => { L.forEach(([c, n, m]) => KRX.push({ code: c, name: n, mkt: m })); render(); }).catch(() => {});
-const byCode = c => KRX.find(x => x.code === c);
+// 미국주식: 많이 찾는 종목·ETF 목록 + 목록에 없으면 티커로 직접
+const US = [];
+const POP_US = ["AAPL", "NVDA", "TSLA", "SPY", "QQQ"];
+fetch("us.json?v=1").then(r => r.json()).then(L => { L.forEach(([c, n, en]) => US.push({ code: c, name: n, en, mkt: "US" })); render(); }).catch(() => {});
+const TICKER = /^[A-Z][A-Z.\-]{0,9}$/;
+const byCode = (c, mkt) => mkt === "US" ? (US.find(x => x.code === c) || (TICKER.test(c) ? { code: c, name: c, mkt: "US" } : null)) : (KRX.find(x => x.code === c) || (!mkt && US.find(x => x.code === c)));
+const isUSm = m => m === "US";
 function search(q) {
-  q = q.trim().toLowerCase(); if (!q) return POP.map(byCode).filter(Boolean);
+  q = q.trim().toLowerCase(); if (!q) return [...POP.slice(0, 6).map(c => byCode(c)), ...POP_US.map(c => byCode(c, "US"))].filter(Boolean);
   const e = [], a = [], b = [];
-  for (const x of KRX) { const n = x.name.toLowerCase(); if (x.code === q || n === q) e.push(x); else if (x.code.startsWith(q) || n.startsWith(q)) a.push(x); else if (n.includes(q)) b.push(x); }
+  for (const x of [...KRX, ...US]) {
+    const n = x.name.toLowerCase(), c = x.code.toLowerCase(), en = (x.en || "").toLowerCase();
+    if (c === q || n === q || en === q) e.push(x); else if (c.startsWith(q) || n.startsWith(q) || en.startsWith(q)) a.push(x); else if (n.includes(q) || en.includes(q)) b.push(x);
+  }
   a.sort((x, y) => x.name.length - y.name.length);
-  return [...e, ...a, ...b].slice(0, 8);
+  const r = [...e, ...a, ...b].slice(0, 8);
+  const Q = q.toUpperCase();
+  if (TICKER.test(Q) && !/\d/.test(Q) && !r.some(x => x.code === Q)) r.push({ code: Q, name: `${Q} (티커로 찾기)`, mkt: "US", custom: true });
+  return r;
+}
+// 미국 종목: 거래소(NAS·NYS·AMS)와 이름을 서버에서 확인
+async function resolveUS(code) {
+  const j = await bot("bars", { code, mkt: "US", range: "1y" });
+  if (!j.bars || j.bars.length < 30) throw new Error(`${code}: 미국 종목을 찾지 못했거나 시세가 부족해요`);
+  BARS.set(`US:${code}|1y`, j.bars);
+  return j;
 }
 
 // ---------- 상태 ----------
@@ -46,7 +68,7 @@ async function bot(op, body = {}) {
 }
 const BARS = new Map();
 async function getBars(code, mkt, range) {
-  const k = `${code}|${range}`; if (BARS.has(k)) return BARS.get(k);
+  const k = `${mkt === "US" ? "US:" : ""}${code}|${range}`; if (BARS.has(k)) return BARS.get(k);
   const j = await bot("bars", { code, mkt, range });
   if (!j.bars || j.bars.length < 30) throw new Error("이 종목은 과거 시세가 충분하지 않아요");
   BARS.set(k, j.bars); return j.bars;
@@ -55,7 +77,7 @@ async function getBars(code, mkt, range) {
 async function loadAll() {
   if (!S.user) return;
   const [st, set, rules, orders, eq, ai, learn] = await Promise.all([
-    bot("status").catch(e => ({ error: e.message })),
+    bot("status", { us: LS.get("pl:us", false) }).catch(e => ({ error: e.message })),
     sb.from("pilot_settings").select("*").eq("user_id", S.user.id).maybeSingle(),
     sb.from("pilot_rules").select("*").order("created_at"),
     sb.from("pilot_orders").select("*").order("at", { ascending: false }).limit(60),
@@ -65,6 +87,8 @@ async function loadAll() {
   ]);
   S.ai = ai.data || []; S.learn = learn.data || [];
   await loadPush();
+  const wantUS = (rules.data || []).some(r => r.mkt === "US") || !!set.data?.us_on;
+  if (wantUS !== LS.get("pl:us", false)) { LS.set("pl:us", wantUS); if (wantUS && !st.us && !st.us_error && st.configured) Object.assign(st, await bot("status", { us: true }).catch(() => ({}))); }
   S.st = st; S.set = set.data || null; S.rules = rules.data || []; S.orders = orders.data || []; S.equity = eq.data || [];
   render();
 }
@@ -79,9 +103,9 @@ function nav() {
 function stockPicker(id, cur) {
   const open = S.pick === id;
   return `<div class="picker">
-    <button class="pick-btn" data-pick="${id}">${cur && cur.code ? `<b>${esc(cur.name)}</b> <small>${esc(cur.code)}</small>` : "종목 고르기"}<i>⌄</i></button>
-    ${open ? `<div class="pick-pop"><input id="pick-q" placeholder="이름이나 6자리 코드" value="${esc(S.q)}" autocomplete="off">
-      <div class="pick-list">${search(S.q).map(x => `<button data-pickset="${id}" data-code="${x.code}">${esc(x.name)} <small>${x.code} · ${x.mkt === "KQ" ? "코스닥" : "코스피"}</small></button>`).join("") || `<p class="muted">찾는 종목이 없어요</p>`}</div></div>` : ""}
+    <button class="pick-btn" data-pick="${id}">${cur && cur.code ? `<b>${cur.mkt === "US" ? "🇺🇸 " : ""}${esc(cur.name)}</b> <small>${esc(cur.code)}</small>` : "종목 고르기"}<i>⌄</i></button>
+    ${open ? `<div class="pick-pop"><input id="pick-q" placeholder="이름 · 6자리 코드 · 미국 티커(AAPL)" value="${esc(S.q)}" autocomplete="off">
+      <div class="pick-list">${search(S.q).map(x => `<button data-pickset="${id}" data-code="${x.code}" data-mkt="${x.mkt}">${esc(x.name)} <small>${x.mkt === "US" ? `🇺🇸 ${x.code}${x.en ? ` · ${esc(x.en)}` : ""}` : `${x.code} · ${x.mkt === "KQ" ? "코스닥" : "코스피"}`}</small></button>`).join("") || `<p class="muted">찾는 종목이 없어요</p>`}</div></div>` : ""}
   </div>`;
 }
 function paramInputs(sid, P, pre) {
@@ -103,7 +127,7 @@ function render() {
 }
 
 function loginHtml() {
-  return `<div class="login"><div class="logo">✈︎</div><h1>Pilot</h1><p>국내주식 모의투자 자동매매 연구실</p>
+  return `<div class="login"><div class="logo">✈︎</div><h1>Pilot</h1><p>국내·미국주식 모의투자 자동매매 연구실</p>
     <form id="login"><input id="em" type="email" placeholder="이메일" autocomplete="username" required><input id="pw" type="password" placeholder="비밀번호" autocomplete="current-password" required>
     ${S.authErr ? `<p class="err">${esc(S.authErr)}</p>` : ""}<button class="btn primary">로그인</button></form>
     <p class="muted">Money·Pulse와 같은 계정이에요.</p>
@@ -135,17 +159,43 @@ function homeHtml() {
       ${S.equity.length > 1 ? `<div id="eq-mini">${miniLine(S.equity.map(e => +e.total))}</div>` : ""}</div>`;
     h += `<div class="card"><h2>보유 종목 <small>${B.holdings.length}</small></h2>${B.holdings.length ? `<div class="rows">${B.holdings.map(x => `<div class="row"><div><b>${esc(x.name)}</b><small>${x.code} · ${x.qty}주 · 평단 ${won(x.avg)}</small></div><div class="r"><b>${won(x.value)}</b><small class="${sign(x.pl)}">${won(x.pl)} (${pct(x.rate)})</small></div></div>`).join("")}</div>` : `<p class="muted">보유 종목이 없어요.</p>`}</div>`;
   }
+  h += usCard();
   h += aiMini();
   h += botCard();
-  const today = S.orders.filter(o => o.day === st.now?.day);
+  h += usBotCard();
+  const today = S.orders.filter(o => o.mkt === "US" ? o.day === st.ny?.day : o.day === st.now?.day);
   h += `<div class="card"><h2>오늘 주문 <small>${today.length}</small></h2>${today.length ? orderRows(today) : `<p class="muted">오늘 낸 주문이 없어요.</p>`}</div>`;
   h += `<p class="fine">모의투자 계좌(가상 돈)로만 주문해요. 백테스트와 모의 결과는 실제 수익을 보장하지 않아요.</p>`;
   return h;
 }
+function usCard() {
+  const st = S.st, U = st?.us;
+  if (!st?.configured || !LS.get("pl:us", false)) return "";
+  if (!U) return `<div class="card warn"><b>🇺🇸 미국주식 계좌를 못 불러왔어요</b><p>${esc(st.us_error || "잠시 뒤 새로고침해 주세요")}</p><p class="muted">모의투자 신청 때 해외주식도 신청했는지 KIS Developers에서 확인해 주세요.</p></div>`;
+  return `<div class="card acct"><div class="acct-top"><span class="muted">🇺🇸 미국주식 (달러)</span><button class="link" data-act="refresh">새로고침</button></div>
+    <div class="big">${U.total == null ? `$${usd(U.stock)}<small> 주식 평가</small>` : `$${usd(U.total)}`}</div>
+    <div class="kv"><span>평가손익</span><b class="${sign(U.pl)}">$${usd(U.pl)} ${U.buy ? `(${pct(U.pl / U.buy)})` : ""}</b></div>
+    <div class="kv"><span>주문 가능 달러</span><b>${U.cash == null ? "-" : `$${usd(U.cash)}`}</b></div>
+    <div class="kv"><span>주식 평가</span><b>$${usd(U.stock)}</b></div>
+    ${U.holdings.length ? `<div class="rows">${U.holdings.map(x => `<div class="row"><div><b>${esc(x.name)}</b><small>${x.code} · ${x.qty}주 · 평단 $${usd(x.avg)}</small></div><div class="r"><b>$${usd(x.value)}</b><small class="${sign(x.pl)}">$${usd(x.pl)} (${pct(x.rate)})</small></div></div>`).join("")}</div>` : `<p class="muted">미국 보유 종목이 없어요.</p>`}</div>`;
+}
+function usBotCard() {
+  const set = S.set || {}, n = S.rules.filter(r => r.active && r.mkt === "US").length;
+  if (!n && !set.us_on) return "";
+  const lr = S.st?.last_run_us, items = (S.dryUS || lr)?.items || [];
+  return `<div class="card bot"><div class="bot-top"><div><h2>🇺🇸 미국장 봇</h2><p class="muted">미국장(뉴욕 09:30~16:00 · 한국 시간 밤 11:30~새벽 6:00, 서머타임 땐 한 시간 빨라요) 5분마다 미국 규칙 ${n}개를 확인해요</p></div>
+      <button class="switch ${set.us_on ? "on" : ""}" data-act="us-toggle" role="switch" aria-checked="${!!set.us_on}" ${S.st?.configured ? "" : "disabled"}><i></i></button></div>
+    <ul class="bullets"><li>모의투자는 미국주식 시장가 주문이 안 돼서, <b>현재가보다 0.5% 유리한 지정가</b>로 내요 (사기 +0.5%, 팔기 −0.5%). 그래도 안 맞으면 그날 미체결로 남아요</li>
+      <li>종가 전략은 마감 30분 전(뉴욕 15:30)부터 판단해요 · 1회 $${usd(set.us_budget ?? 1000)} · 손절·최대 종목·하루 주문 수는 국내와 같은 설정을 따로 적용해요</li><li>AI 아침 회의는 국내장만 봐요. 자가학습은 미국 규칙도 같이 봐요</li></ul>
+    <div class="btns"><button class="btn" data-act="dry-us" ${S.st?.configured && n ? "" : "disabled"}>${S.busy.dryUS ? "점검 중…" : "지금 점검 (주문 안 함)"}</button></div>
+    ${items.length ? `<div class="runlog"><p class="muted">${S.dryUS ? "방금 점검 결과" : `마지막 실행 ${new Date(lr.at).toLocaleString("ko-KR", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}`}</p>
+      ${items.map(x => `<div class="run ${x.act || ""}"><b>${esc(x.name)}</b> <small>${esc(x.strategy || "")}</small><span>${x.act ? (x.act === "buy" ? "매수 " : "매도 ") : ""}${esc(x.note || "")}${x.why ? ` — ${esc(x.why)}` : ""}</span></div>`).join("")}</div>` : ""}
+  </div>`;
+}
 function botCard() {
-  const set = S.set || {}, lr = S.st?.last_run, act = S.rules.filter(r => r.active).length;
+  const set = S.set || {}, lr = S.st?.last_run, act = S.rules.filter(r => r.active && r.mkt !== "US").length;
   const items = (S.dry || lr)?.items || [];
-  return `<div class="card bot"><div class="bot-top"><div><h2>자동매매 봇</h2><p class="muted">장중(평일 09:00~15:20) 5분마다 규칙 ${act}개를 확인해요</p></div>
+  return `<div class="card bot"><div class="bot-top"><div><h2>🇰🇷 국내장 봇</h2><p class="muted">장중(평일 09:00~15:20) 5분마다 규칙 ${act}개를 확인해요</p></div>
       <button class="switch ${set.bot_on ? "on" : ""}" data-act="bot-toggle" role="switch" aria-checked="${!!set.bot_on}" ${S.st?.configured ? "" : "disabled"}><i></i></button></div>
     <ul class="bullets"><li>변동성 돌파(장중 전략)는 장중에 바로, 나머지(종가 전략)는 15:00 이후에 판단해요</li>${set.ai_gate ? `<li>AI 운용위원회가 '보류'한 종목은 사지 않아요</li>` : ""}<li>손절 ${((+set.stop_loss || 0) * 100).toFixed(1)}%${+set.take_profit ? ` · 익절 ${(+set.take_profit * 100).toFixed(1)}%` : ""} · 1회 ${won(set.budget)}원 · 최대 ${set.max_positions ?? "-"}종목 · 하루 ${set.max_orders ?? "-"}건</li></ul>
     <div class="btns"><button class="btn" data-act="dry" ${S.st?.configured && act ? "" : "disabled"}>${S.busy.dry ? "점검 중…" : "지금 점검 (주문 안 함)"}</button></div>
@@ -166,8 +216,8 @@ function setupGuide() {
     <button class="btn" data-act="refresh">새로고침</button></div>`;
 }
 function orderRows(list) {
-  return `<div class="rows">${list.map(o => `<div class="row"><div><b>${esc(o.name || o.code)}</b> <span class="tag ${o.side}">${o.side === "buy" ? "매수" : "매도"}</span> <span class="tag">${o.kind === "auto" ? "자동" : "수동"}</span>
-    <small>${new Date(o.at).toLocaleString("ko-KR", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })} · ${o.qty}주 · ${won(o.price)}원${o.reason ? ` · ${esc(o.reason)}` : ""}</small></div>
+  return `<div class="rows">${list.map(o => `<div class="row"><div><b>${o.mkt === "US" ? "🇺🇸 " : ""}${esc(o.name || o.code)}</b> <span class="tag ${o.side}">${o.side === "buy" ? "매수" : "매도"}</span> <span class="tag">${o.kind === "auto" ? "자동" : "수동"}</span>
+    <small>${new Date(o.at).toLocaleString("ko-KR", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })} · ${o.qty}주 · ${money(o.price, o.mkt)}${o.reason ? ` · ${esc(o.reason)}` : ""}</small></div>
     <div class="r">${o.ok ? `<small class="ok">접수</small>` : `<small class="bad" title="${esc(o.msg)}">실패</small>`}</div></div>${o.ok ? "" : `<p class="errline">${esc(o.msg || "")}</p>`}`).join("")}</div>`;
 }
 function miniLine(v, w = 320, h = 54) {
@@ -181,7 +231,7 @@ function miniLine(v, w = 320, h = 54) {
 function rulesHtml() {
   let h = `<div class="card"><h2>내 규칙 <small>${S.rules.length}</small></h2><p class="muted">종목 하나에 전략 하나. 켜 둔 규칙만 봇이 따라요.</p>`;
   h += S.rules.length ? `<div class="rules">${S.rules.map(r => `<div class="rule ${r.active ? "" : "off"}">
-      <div class="rule-top"><div><b>${esc(r.name)}</b> <small>${r.code}</small>${r.off_by === "learn" && !r.active ? ` <span class="tag">자가학습이 끔</span>` : ""}</div><button class="switch sm ${r.active ? "on" : ""}" data-rule-toggle="${r.id}" role="switch" aria-checked="${r.active}"><i></i></button></div>
+      <div class="rule-top"><div><b>${r.mkt === "US" ? "🇺🇸 " : ""}${esc(r.name)}</b> <small>${r.code}</small>${r.off_by === "learn" && !r.active ? ` <span class="tag">자가학습이 끔</span>` : ""}</div><button class="switch sm ${r.active ? "on" : ""}" data-rule-toggle="${r.id}" role="switch" aria-checked="${r.active}"><i></i></button></div>
       <div class="rule-s">${STRATS[r.strategy]?.icon || ""} ${esc(STRATS[r.strategy]?.name || r.strategy)} <small>${esc(paramText(r.strategy, r.params))}</small></div>
       <div class="btns"><button class="btn sm" data-rule-bt="${r.id}">백테스트</button><button class="btn sm ghost" data-rule-del="${r.id}">삭제</button></div></div>`).join("")}</div>`
     : `<p class="muted">아직 규칙이 없어요. 아래에서 만들거나, 백테스트에서 '이 설정으로 규칙 만들기'를 눌러요.</p>`;
@@ -290,7 +340,7 @@ function pmHtml(a) {
 // 백테스트
 function btHtml() {
   const B = S.bt, R = S.btRes;
-  let h = `<div class="card"><h2>백테스트</h2><p class="muted">과거 일봉으로 '그때 이 규칙대로 했다면'을 계산해요. 수수료 0.015%, 매도세 0.2%, 미끄러짐 0.05%를 넣었어요.</p>
+  let h = `<div class="card"><h2>백테스트</h2><p class="muted">과거 일봉으로 '그때 이 규칙대로 했다면'을 계산해요. ${B.mkt === "US" ? "미국주식: 수수료 0.25%(사고팔 때 각각), 미끄러짐 0.05%를 넣었어요. 환율 변화는 빼고 달러 기준이에요." : "수수료 0.015%, 매도세 0.2%, 미끄러짐 0.05%를 넣었어요."}</p>
     ${stockPicker("bt", B)}
     <h3>전략</h3>${stratSelect(B.strategy, "data-bt-strat")}<p class="desc">${esc(STRATS[B.strategy].desc)}</p>
     <div class="grid2">${paramInputs(B.strategy, B.params, "bt")}
@@ -315,9 +365,9 @@ function btHtml() {
       <p class="vs">같은 기간 <b>그냥 들고 있었다면</b> <b class="${sign(R.bh)}">${pct(R.bh)}</b> (최대 낙폭 ${pct(R.bhMdd)}) · 주식을 들고 있던 기간 ${(R.exposure * 100).toFixed(0)}%</p>
       <div id="bt-chart" class="chart"></div>
       <div class="legend"><span><i class="l1"></i>규칙대로</span><span><i class="l2"></i>그냥 들고 있기</span><span><i class="tri up">▲</i>매수</span><span><i class="tri dn">▼</i>매도</span></div>
-      ${R.open ? `<p class="muted">지금 보유 중: ${R.open.in}에 ${won(R.open.pin)}원 · 현재 ${pct(R.open.ret)}</p>` : ""}
+      ${R.open ? `<p class="muted">지금 보유 중: ${R.open.in}에 ${money(R.open.pin, B.mkt)} · 현재 ${pct(R.open.ret)}</p>` : ""}
       ${S.user ? `<button class="btn primary wide" data-act="bt-to-rule">이 설정으로 규칙 만들기</button>` : ""}</div>`;
-    if (R.trades.length) h += `<div class="card"><h2>거래 기록 <small>최근 ${Math.min(30, R.trades.length)}건</small></h2><div class="rows">${R.trades.slice(-30).reverse().map(t => `<div class="row"><div><b>${t.in} → ${t.out}</b><small>${won(t.pin)} → ${won(t.pout)} · ${t.days}일 · ${esc(t.whyOut)}</small></div><div class="r"><b class="${sign(t.ret)}">${pct(t.ret, 2)}</b></div></div>`).join("")}</div></div>`;
+    if (R.trades.length) h += `<div class="card"><h2>거래 기록 <small>최근 ${Math.min(30, R.trades.length)}건</small></h2><div class="rows">${R.trades.slice(-30).reverse().map(t => `<div class="row"><div><b>${t.in} → ${t.out}</b><small>${priceOnly(t.pin, S.bt.mkt)} → ${priceOnly(t.pout, S.bt.mkt)} · ${t.days}일 · ${esc(t.whyOut)}</small></div><div class="r"><b class="${sign(t.ret)}">${pct(t.ret, 2)}</b></div></div>`).join("")}</div></div>`;
   }
   h += `<p class="fine">과거 결과는 미래 수익을 보장하지 않아요. 시세는 Yahoo Finance 일봉(수정주가)이라 증권사 화면과 조금 다를 수 있어요.</p>`;
   return h;
@@ -338,17 +388,18 @@ function drawBt() {
   const all = eq.concat(bh), elo = Math.min(...all), ehi = Math.max(...all), ey = v => top + gap + (1 - (v - elo) / ((ehi - elo) || 1)) * (H - top - gap - 6);
   const eqL = eq.map((v, i) => `${x(i).toFixed(1)},${ey(v).toFixed(1)}`).join(" "), bhL = bh.map((v, i) => `${x(i).toFixed(1)},${ey(v).toFixed(1)}`).join(" ");
   el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
-    <text x="6" y="14" class="ax">가격 ${won(hi)}</text><text x="6" y="${top - 4}" class="ax">${won(lo)}</text>
+    <text x="6" y="14" class="ax">가격 ${priceOnly(hi, S.bt.mkt)}</text><text x="6" y="${top - 4}" class="ax">${priceOnly(lo, S.bt.mkt)}</text>
     <polyline points="${price}" class="pl"/>${marks}
     <line x1="0" x2="${W}" y1="${top + gap / 2}" y2="${top + gap / 2}" class="sep"/>
     <text x="6" y="${top + gap + 12}" class="ax">자산</text>
     <polyline points="${bhL}" class="bhl"/><polyline points="${eqL}" class="eql"/></svg>`;
 }
+const btRisk = () => ({ sl: S.bt.sl / 100, tp: S.bt.tp / 100, cost: COST[S.bt.mkt === "US" ? "US" : "KR"] });
 async function runBt() {
   const B = S.bt; S.busy.bt = true; S.btCmp = null; render();
   try {
     const bars = await getBars(B.code, B.mkt, B.range);
-    S.btBars = bars; S.btRes = backtest(B.strategy, B.params, bars, { sl: B.sl / 100, tp: B.tp / 100 });
+    S.btBars = bars; S.btRes = backtest(B.strategy, B.params, bars, btRisk());
   } catch (e) { toast(e.message); }
   S.busy.bt = false; render();
 }
@@ -357,7 +408,7 @@ async function runCmp() {
   try {
     const bars = await getBars(B.code, B.mkt, B.range);
     S.btBars = bars;
-    const rows = Object.keys(STRATS).map(id => { const r = backtest(id, defaults(id), bars, { sl: B.sl / 100, tp: B.tp / 100 }); return { id, ret: r.ret, mdd: r.mdd, n: r.trades.length, win: r.win, bh: r.bh, bhMdd: r.bhMdd }; });
+    const rows = Object.keys(STRATS).map(id => { const r = backtest(id, defaults(id), bars, btRisk()); return { id, ret: r.ret, mdd: r.mdd, n: r.trades.length, win: r.win, bh: r.bh, bhMdd: r.bhMdd }; });
     S.btCmp = { rows: rows.sort((a, b) => b.ret - a.ret), bh: rows[0].bh, bhMdd: rows[0].bhMdd };
   } catch (e) { toast(e.message); }
   S.busy.bt = false; render();
@@ -369,12 +420,12 @@ function ordersHtml() {
   let h = "";
   if (!S.st?.configured) h += `<div class="card warn">증권사 키를 넣어야 주문할 수 있어요. 홈의 '증권사 연결하기'를 봐 주세요.</div>`;
   h += `<div class="card"><h2>직접 주문 <small>모의투자</small></h2>${stockPicker("ord", o)}
-    ${q && q.code === o.code ? `<div class="quote"><b>${won(q.price)}원</b> <span class="${sign(q.chg)}">${pct(q.chg, 2)}</span> <small>시가 ${won(q.open)} · 고가 ${won(q.high)} · 저가 ${won(q.low)}</small></div>` : ""}
+    ${q && q.code === o.code ? (o.mkt === "US" ? `<div class="quote"><b>$${usd(q.price)}</b> <span class="${sign(q.chg)}">${pct(q.chg, 2)}</span> <small>${q.src === "yahoo" ? "증권사 시세를 못 받아 야후 종가로 보여줘요" : "한국투자증권 시세"}</small></div>` : `<div class="quote"><b>${won(q.price)}원</b> <span class="${sign(q.chg)}">${pct(q.chg, 2)}</span> <small>시가 ${won(q.open)} · 고가 ${won(q.high)} · 저가 ${won(q.low)}</small></div>`) : ""}
     <div class="seg side"><button data-side="buy" aria-pressed="${o.side === "buy"}">사기</button><button data-side="sell" aria-pressed="${o.side === "sell"}">팔기</button></div>
     <div class="grid2"><label class="fld"><span>수량 (주)</span><input type="number" inputmode="numeric" id="o-qty" value="${o.qty}" min="1" step="1"></label>
-      <label class="fld"><span>가격</span><select id="o-type"><option value="market" ${o.type === "market" ? "selected" : ""}>시장가</option><option value="limit" ${o.type === "limit" ? "selected" : ""}>지정가</option></select></label>
-      ${o.type === "limit" ? `<label class="fld"><span>지정가 (원)</span><input type="number" inputmode="numeric" id="o-price" value="${o.price}" min="1" step="1"></label>` : ""}</div>
-    ${q && q.code === o.code && o.qty ? `<p class="muted">대략 ${won((o.type === "limit" && o.price ? +o.price : q.price) * o.qty)}원</p>` : ""}
+      <label class="fld"><span>가격</span><select id="o-type"><option value="market" ${o.type === "market" ? "selected" : ""}>${o.mkt === "US" ? "현재가 근처 (자동 지정가)" : "시장가"}</option><option value="limit" ${o.type === "limit" ? "selected" : ""}>지정가</option></select></label>
+      ${o.type === "limit" ? `<label class="fld"><span>지정가 (${o.mkt === "US" ? "달러" : "원"})</span><input type="number" inputmode="decimal" id="o-price" value="${o.price}" min="0.01" step="${o.mkt === "US" ? "0.01" : "1"}"></label>` : ""}</div>
+    ${q && q.code === o.code && o.qty ? `<p class="muted">대략 ${money((o.type === "limit" && o.price ? +o.price : q.price) * o.qty, o.mkt)}${o.mkt === "US" ? " · 모의투자는 미국주식 시장가가 안 돼서 지정가로 내요" : ""}</p>` : ""}
     <button class="btn primary wide ${o.side}" data-act="order" ${S.st?.configured && o.code ? "" : "disabled"}>${S.busy.order ? "보내는 중…" : `${o.side === "buy" ? "모의 매수" : "모의 매도"} 주문`}</button></div>`;
   h += `<div class="card"><h2>주문 기록 <small>최근 ${S.orders.length}</small></h2>${S.orders.length ? orderRows(S.orders) : `<p class="muted">아직 주문이 없어요.</p>`}
     <p class="muted">'접수'는 증권사가 주문을 받았다는 뜻이에요. 체결 여부는 홈의 보유 종목·예수금으로 확인해요.</p></div>`;
@@ -386,6 +437,7 @@ function setHtml() {
   const s = S.set || {};
   return `${pushHtml()}<div class="card"><h2>봇 규칙</h2><div class="grid2">
       <label class="fld"><span>1회 매수 금액 (원)</span><input type="number" inputmode="numeric" id="s-budget" value="${s.budget ?? 1000000}" min="10000" step="10000"></label>
+      <label class="fld"><span>🇺🇸 1회 매수 금액 (달러)</span><input type="number" inputmode="decimal" id="s-usbudget" value="${s.us_budget ?? 1000}" min="10" step="50"></label>
       <label class="fld"><span>최대 보유 종목 수</span><input type="number" inputmode="numeric" id="s-maxpos" value="${s.max_positions ?? 5}" min="1" max="30"></label>
       <label class="fld"><span>하루 최대 자동 주문</span><input type="number" inputmode="numeric" id="s-maxord" value="${s.max_orders ?? 10}" min="1" max="100"></label>
       <label class="fld"><span>손절 % (0 = 안 씀)</span><input type="number" inputmode="decimal" id="s-sl" value="${((+s.stop_loss || 0) * 100).toFixed(1)}" min="0" max="50" step="0.5"></label>
@@ -462,9 +514,14 @@ async function saveSet(patch) {
   if (error) { toast("저장 못 했어요: " + error.message); return false; }
   Object.assign(S.set, patch); return true;
 }
-function pickSet(id, code) {
-  const x = byCode(code); if (!x) return;
-  const v = { code: x.code, name: x.name, mkt: x.mkt };
+async function pickSet(id, code, mkt) {
+  const x = byCode(code, mkt); if (!x) return;
+  const v = { code: x.code, name: x.name.replace(/ \(티커로 찾기\)$/, ""), mkt: x.mkt, excd: null };
+  if (x.mkt === "US") {
+    S.pick = null; S.q = ""; toast(`${x.code} 확인 중…`); render();
+    try { const j = await resolveUS(x.code); v.excd = j.excd || "NAS"; if (!US.some(u => u.code === x.code) && j.name) v.name = j.name.slice(0, 30); }
+    catch (e) { return toast(e.message); }
+  }
   if (id === "bt") { Object.assign(S.bt, v); S.btRes = null; S.btCmp = null; LS.set("pl:bt", S.bt); }
   if (id === "rule") Object.assign(S.ruleNew, v);
   if (id === "ord") { Object.assign(S.ord, v); S.quote = null; loadQuote(); }
@@ -472,7 +529,7 @@ function pickSet(id, code) {
 }
 async function loadQuote() {
   if (!S.st?.configured || !S.ord.code) return;
-  try { const j = await bot("quote", { codes: [S.ord.code] }); const q = j.quotes?.[0]; if (q && !q.error) { S.quote = q; if (S.view === "orders") render(); } } catch (e) { /* 조용히 */ }
+  try { const j = S.ord.mkt === "US" ? await bot("quote", { mkt: "US", code: S.ord.code, excd: S.ord.excd }) : await bot("quote", { codes: [S.ord.code] }); const q = j.quotes?.[0]; if (q && !q.error) { S.quote = q; if (S.view === "orders") render(); } } catch (e) { /* 조용히 */ }
 }
 
 document.addEventListener("click", async e => {
@@ -480,8 +537,8 @@ document.addEventListener("click", async e => {
   const d = t.dataset;
   if (d.view) return setView(d.view);
   if (d.pick) { S.pick = S.pick === d.pick ? null : d.pick; S.q = ""; return render(); }
-  if (d.pickset) return pickSet(d.pickset, d.code);
-  if (d.btStrat) { S.bt.strategy = d.btStrat; S.bt.params = defaults(d.btStrat); LS.set("pl:bt", S.bt); if (S.btBars && S.btCmp) { S.btRes = backtest(S.bt.strategy, S.bt.params, S.btBars, { sl: S.bt.sl / 100, tp: S.bt.tp / 100 }); S.btCmp = null; } else S.btRes = null; render(); if (t.tagName === "TR") scrollTo(0, 9999); return; }
+  if (d.pickset) return pickSet(d.pickset, d.code, d.mkt);
+  if (d.btStrat) { S.bt.strategy = d.btStrat; S.bt.params = defaults(d.btStrat); LS.set("pl:bt", S.bt); if (S.btBars && S.btCmp) { S.btRes = backtest(S.bt.strategy, S.bt.params, S.btBars, btRisk()); S.btCmp = null; } else S.btRes = null; render(); if (t.tagName === "TR") scrollTo(0, 9999); return; }
   if (d.btRange) { S.bt.range = d.btRange; S.btRes = null; S.btCmp = null; LS.set("pl:bt", S.bt); return render(); }
   if (d.ruleStrat) { S.ruleNew.strategy = d.ruleStrat; S.ruleNew.params = defaults(d.ruleStrat); return render(); }
   if (d.side) { S.ord.side = d.side; return render(); }
@@ -515,7 +572,7 @@ document.addEventListener("click", async e => {
   }
   if (d.ruleToggle) { const r = S.rules.find(x => x.id === d.ruleToggle); r.active = !r.active; r.off_by = null; render(); const { error } = await sb.from("pilot_rules").update({ active: r.active, off_by: null }).eq("id", r.id); if (error) { r.active = !r.active; toast(error.message); render(); } return; }
   if (d.ruleDel) { const r = S.rules.find(x => x.id === d.ruleDel); if (!confirm(`'${r.name} · ${STRATS[r.strategy]?.name}' 규칙을 지울까요?`)) return; const { error } = await sb.from("pilot_rules").delete().eq("id", r.id); if (error) return toast(error.message); S.rules = S.rules.filter(x => x.id !== r.id); return render(); }
-  if (d.ruleBt) { const r = S.rules.find(x => x.id === d.ruleBt), k = byCode(r.code); S.bt = { ...S.bt, code: r.code, name: r.name, mkt: k?.mkt || "KS", strategy: r.strategy, params: { ...defaults(r.strategy), ...r.params }, sl: +((+S.set?.stop_loss || 0) * 100).toFixed(1), tp: +((+S.set?.take_profit || 0) * 100).toFixed(1) }; LS.set("pl:bt", S.bt); setView("bt"); return runBt(); }
+  if (d.ruleBt) { const r = S.rules.find(x => x.id === d.ruleBt), k = byCode(r.code, r.mkt === "US" ? "US" : undefined); S.bt = { ...S.bt, code: r.code, name: r.name, mkt: r.mkt === "US" ? "US" : k?.mkt || "KS", excd: r.excd, strategy: r.strategy, params: { ...defaults(r.strategy), ...r.params }, sl: +((+S.set?.stop_loss || 0) * 100).toFixed(1), tp: +((+S.set?.take_profit || 0) * 100).toFixed(1) }; LS.set("pl:bt", S.bt); setView("bt"); return runBt(); }
   switch (d.act) {
     case "guest": S.guest = true; LS.set("pl:guest", true); S.view = "bt"; return render();
     case "to-login": S.guest = false; LS.set("pl:guest", false); return render();
@@ -532,31 +589,38 @@ document.addEventListener("click", async e => {
     case "push": return S.push.on ? disablePush() : enablePush();
     case "push-test": try { const r = await bot("push_test"); toast(r.sent ? "시험 알림을 보냈어요 · 곧 도착해요" : "보낼 기기가 없어요. 알림을 다시 켜 주세요"); } catch (err) { toast(err.message); } return;
     case "ai-gate": { const on = !S.set.ai_gate; if (await saveSet({ ai_gate: on })) toast(on ? "위원회 '보류'를 봇이 따라요" : "위원회 판단과 상관없이 규칙대로 사요"); return render(); }
+    case "dry-us": S.busy.dryUS = true; render(); try { S.dryUS = await bot("run", { dry: true, mkt: "US" }); if (S.dryUS.skipped) toast(S.dryUS.skipped); } catch (e) { toast(e.message); } S.busy.dryUS = false; return render();
+    case "us-toggle": {
+      const on = !S.set.us_on;
+      if (on && !S.rules.some(r => r.active && r.mkt === "US")) return toast("켜 둔 미국 규칙이 없어요. 전략 탭에서 미국 종목으로 먼저 만들어요");
+      if (on && !confirm("미국장 봇을 켤까요?\n미국장 시간(한국 시간 밤~새벽)에 5분마다 규칙대로 모의계좌에 지정가 주문을 내요.")) return;
+      if (await saveSet({ us_on: on })) { LS.set("pl:us", true); toast(on ? "미국장 봇을 켰어요" : "미국장 봇을 껐어요"); } return render();
+    }
     case "dry": S.busy.dry = true; render(); try { S.dry = await bot("run", { dry: true }); if (S.dry.skipped) toast(S.dry.skipped); } catch (e) { toast(e.message); } S.busy.dry = false; return render();
     case "rule-new": S.ruleNew = { code: "", name: "", mkt: "", strategy: "ma", params: defaults("ma") }; return render();
     case "rule-cancel": S.ruleNew = null; return render();
     case "rule-save": {
       const n = S.ruleNew; if (!n.code) return toast("종목을 골라 주세요");
       if (S.rules.some(r => r.code === n.code && r.active)) toast("같은 종목에 켜진 규칙이 이미 있어요. 봇은 첫 번째 규칙만 따라요");
-      const { data, error } = await sb.from("pilot_rules").insert({ user_id: S.user.id, code: n.code, name: n.name, strategy: n.strategy, params: n.params }).select().single();
+      const { data, error } = await sb.from("pilot_rules").insert({ user_id: S.user.id, code: n.code, name: n.name, strategy: n.strategy, params: n.params, mkt: n.mkt === "US" ? "US" : "KR", excd: n.mkt === "US" ? (n.excd || "NAS") : null }).select().single();
       if (error) return toast(error.message);
-      S.rules.push(data); S.ruleNew = null; toast("규칙을 저장했어요"); return render();
+      S.rules.push(data); S.ruleNew = null; toast(data.mkt === "US" ? "미국 규칙을 저장했어요 · 홈에서 미국장 봇을 켜야 돌아가요" : "규칙을 저장했어요"); if (data.mkt === "US" && !LS.get("pl:us", false)) { LS.set("pl:us", true); loadAll(); } return render();
     }
     case "bt-run": return runBt();
     case "bt-cmp": return runCmp();
-    case "bt-to-rule": S.ruleNew = { code: S.bt.code, name: S.bt.name, mkt: S.bt.mkt, strategy: S.bt.strategy, params: { ...S.bt.params } }; setView("rules"); return;
+    case "bt-to-rule": S.ruleNew = { code: S.bt.code, name: S.bt.name, mkt: S.bt.mkt, excd: S.bt.excd, strategy: S.bt.strategy, params: { ...S.bt.params } }; setView("rules"); return;
     case "order": {
       const o = S.ord; if (!o.code || !(o.qty >= 1)) return toast("종목과 수량을 확인해 주세요");
       if (o.type === "limit" && !(+o.price > 0)) return toast("지정가를 넣어 주세요");
-      const txt = `${o.name} ${o.qty}주를 ${o.type === "limit" ? `${won(o.price)}원 지정가로` : "시장가로"} ${o.side === "buy" ? "매수" : "매도"}할까요?\n(모의투자 계좌)`;
+      const txt = `${o.name} ${o.qty}주를 ${o.type === "limit" ? `${money(o.price, o.mkt)} 지정가로` : o.mkt === "US" ? "현재가 근처 지정가로" : "시장가로"} ${o.side === "buy" ? "매수" : "매도"}할까요?\n(모의투자 계좌)`;
       if (!confirm(txt)) return;
       S.busy.order = true; render();
-      try { const r = await bot("order", { code: o.code, name: o.name, side: o.side, qty: o.qty, price: o.type === "limit" ? +o.price : 0 }); toast(r.ok ? `주문 접수 (${r.odno})` : `실패: ${r.msg}`); } catch (err) { toast(err.message); }
+      try { const r = await bot("order", { code: o.code, name: o.name, side: o.side, qty: o.qty, price: o.type === "limit" ? +o.price : 0, mkt: o.mkt === "US" ? "US" : undefined, excd: o.excd }); toast(r.ok ? `주문 접수 (${r.odno})` : `실패: ${r.msg}`); } catch (err) { toast(err.message); }
       S.busy.order = false; await loadAll(); return;
     }
     case "set-save": {
       const v = id => Number($(id).value);
-      const patch = { budget: Math.max(10000, Math.round(v("#s-budget"))), max_positions: Math.max(1, Math.round(v("#s-maxpos"))), max_orders: Math.max(1, Math.round(v("#s-maxord"))), stop_loss: Math.max(0, v("#s-sl")) / 100, take_profit: Math.max(0, v("#s-tp")) / 100 };
+      const patch = { budget: Math.max(10000, Math.round(v("#s-budget"))), max_positions: Math.max(1, Math.round(v("#s-maxpos"))), max_orders: Math.max(1, Math.round(v("#s-maxord"))), stop_loss: Math.max(0, v("#s-sl")) / 100, take_profit: Math.max(0, v("#s-tp")) / 100, us_budget: Math.max(10, Math.round(v("#s-usbudget") * 100) / 100) };
       if (await saveSet(patch)) toast("저장했어요"); return render();
     }
     case "logout": await sb.auth.signOut(); return;
@@ -573,7 +637,7 @@ document.addEventListener("input", e => {
 });
 document.addEventListener("change", e => { if (e.target.id === "o-type") { S.ord.type = e.target.value; render(); } if (e.target.id === "o-qty") render(); });
 document.addEventListener("keydown", e => {
-  if (e.target.id === "pick-q" && e.key === "Enter") { e.preventDefault(); const r = search(S.q)[0]; if (r) pickSet(S.pick, r.code); }
+  if (e.target.id === "pick-q" && e.key === "Enter") { e.preventDefault(); const r = search(S.q)[0]; if (r) pickSet(S.pick, r.code, r.mkt); }
   if (e.key === "Escape" && S.pick) { S.pick = null; render(); }
 });
 document.addEventListener("submit", async e => {

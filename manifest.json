@@ -1,7 +1,7 @@
 {
   "name": "Pilot 모의투자",
   "short_name": "Pilot",
-  "description": "국내주식 모의투자 자동매매 연구실",
+  "description": "국내·미국주식 모의투자 자동매매 연구실",
   "lang": "ko",
   "start_url": "./",
   "scope": "./",

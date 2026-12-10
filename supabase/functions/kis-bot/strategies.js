@@ -25,7 +25,7 @@ export function rsi(bars, i, n) {
 }
 const hiN = (bars, a, b, f) => { let m = -Infinity; for (let k = a; k <= b; k++) m = Math.max(m, bars[k][f]); return m; };
 const loN = (bars, a, b, f) => { let m = Infinity; for (let k = a; k <= b; k++) m = Math.min(m, bars[k][f]); return m; };
-const won = x => Math.round(x).toLocaleString("ko-KR");
+const won = x => x % 1 && Math.abs(x) < 1000 ? (+x).toFixed(2) : Math.round(x).toLocaleString("ko-KR");   // 미국주식은 소수점 둘째 자리까지
 
 export const STRATS = {
   vb: {
@@ -401,8 +401,11 @@ export function decide(id, P, bars, i, pos, risk, closeOnly = true) {
 }
 
 // 백테스트: 한 종목에 가진 돈 전부로 사고팔기. 수수료·세금·미끄러짐 반영.
+// 거래 비용: 국내(수수료 0.015%, 매도세 0.2%) · 미국(수수료 0.25%, 세금 없음)
+export const COST = { KR: { fee: 0.00015, tax: 0.002, slip: 0.0005 }, US: { fee: 0.0025, tax: 0, slip: 0.0005 } };
 export function backtest(id, P, bars, risk = {}, opt = {}) {
-  const cash0 = opt.cash ?? 10_000_000, fee = opt.fee ?? 0.00015, tax = opt.tax ?? 0.002, slip = opt.slip ?? 0.0005;
+  const c = risk.cost || {};   // 미국주식은 COST.US
+  const cash0 = opt.cash ?? 10_000_000, fee = opt.fee ?? c.fee ?? 0.00015, tax = opt.tax ?? c.tax ?? 0.002, slip = opt.slip ?? c.slip ?? 0.0005;
   let cash = cash0, qty = 0, pos = null;
   const trades = [], curve = [], start = Math.max(1, STRATS[id].need(P));
   let peak = cash0, mdd = 0;
