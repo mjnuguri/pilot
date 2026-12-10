@@ -1,0 +1,4 @@
+.temp/
+supabase/.temp/
+**/supabase/.temp/
+_test/
