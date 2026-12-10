@@ -203,3 +203,6 @@ details.dept li { margin: 3px 0; }
 .sgroup:first-of-type { margin-top: 2px; }
 .strats button small { white-space: nowrap; }
 .strats button { text-align: center; line-height: 1.3; }
+.plist { margin-top: 6px; }
+.toggle.sm { margin-top: 0; padding: 10px 0; border-top: 1px solid var(--line); }
+.toggle.sm:first-child { border-top: 0; }

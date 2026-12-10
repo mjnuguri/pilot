@@ -6,6 +6,7 @@
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import { decide, STRATS } from "./strategies.js";
 import { morning, evening, type Ctx } from "./ai.ts";
+import { notify, probe } from "./push.ts";
 
 const admin = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, { auth: { persistSession: false } });
 const CORS = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type", "Access-Control-Allow-Methods": "POST, OPTIONS" };
@@ -214,16 +215,31 @@ async function runBot(dry: boolean) {
     } catch (e) { out.push({ ...row, note: "오류: " + String((e as Error).message || e).slice(0, 160) }); }
   }
   const res = { at: new Date().toISOString(), dry, closeOnly, items: out };
+  const errs = out.filter(x => String(x.note || "").startsWith("오류:"));
+  if (!dry && errs.length) await errOnce(owner, errs.map(x => `${x.name}: ${String(x.note).slice(4, 90)}`).join("\n"));
   if (!dry) {
     await kvSet("last_run", res);
     if (bal.total > 0) await admin.from("pilot_equity").upsert({ user_id: owner, day: now.day, total: bal.total, cash: bal.cash, stock: bal.stock });
   }
   return res;
 }
+// 봇 오류 알림은 하루 한 번만
+async function errOnce(owner: string, body: string) {
+  const k = `err_push_${seoul().day}`;
+  if (await kvGet(k)) return;
+  await kvSet(k, { at: new Date().toISOString() });
+  await notify(admin, owner, "errors", { title: "⚙️ 봇 오류", body: body.slice(0, 300), url: "./?v=home", tag: "pilot-err" }).catch(() => 0);
+}
 async function place(user: string, r: Any, side: "buy" | "sell", qty: number, price: number, why: string, kind = "auto", limit = 0) {
   let ok = false, odno = "", msg = "";
   try { const o = await kisOrder(r.code, side, qty, limit); ok = true; odno = o.odno; msg = o.msg; } catch (e) { msg = String((e as Error).message || e).slice(0, 200); }
   await admin.from("pilot_orders").insert({ user_id: user, code: r.code, name: r.name, side, qty, price, kind, strategy: r.strategy || null, reason: why, ok, odno, msg, day: seoul().day });
+  if (kind === "auto") {
+    const head = `${side === "buy" ? "🔴 매수" : "🔵 매도"} · ${r.name}`;
+    await notify(admin, user, ok ? "orders" : "fails", ok
+      ? { title: `${head} ${qty}주`, body: `시장가 주문 접수 (약 ${won(qty * price)}원)\n${why}`, url: "./?v=home", tag: `ord-${r.code}-${side}` }
+      : { title: `⚠️ 주문 실패 · ${r.name}`, body: `${side === "buy" ? "매수" : "매도"} ${qty}주: ${msg}`, url: "./?v=orders", tag: `fail-${r.code}` }).catch(() => 0);
+  }
   return { ok, odno, msg };
 }
 
@@ -234,6 +250,7 @@ Deno.serve(async req => {
   if (secret && req.headers.get("x-cron-secret") === secret) {
     let cb: Any = {}; try { cb = await req.json(); } catch { /* 빈 몸 */ }
     try {
+      if (cb.job === "push_probe" && cb.sub) return json(await probe(cb.sub));
       // 시험: 예시 규칙으로 회의만 열고 저장하지 않아요 (비밀 헤더로만)
       if (cb.job === "ai_test") {
         const t = { rules: Array.isArray(cb.rules) ? cb.rules.slice(0, 5) : [], set: { budget: 1000000, max_positions: 5, max_orders: 10, stop_loss: 0.05, take_profit: 0 } };
@@ -244,11 +261,24 @@ Deno.serve(async req => {
         if (!owner) return json({ skipped: "주인 계정이 아직 없어요" });
         const { count } = await admin.from("pilot_rules").select("id", { count: "exact", head: true }).eq("user_id", owner).eq("active", true);
         if (!count) return json({ skipped: "켜 둔 규칙이 없어요" });
-        const r = cb.job === "ai_am" ? await morning(ctx(), owner, false) : await evening(ctx(), owner, false);
+        const r: Any = cb.job === "ai_am" ? await morning(ctx(), owner, false) : await evening(ctx(), owner, false);
+        const sm = r.summary || {};
+        if (cb.job === "ai_am") {
+          const hold = (r.verdicts || []).filter((v: Any) => v.go === false);
+          await notify(admin, owner, "meetings", { title: `🏛 아침 회의${sm.stance ? ` · ${sm.stance}` : ""}`, body: `${sm.title || "회의를 마쳤어요"}\n진행 ${(r.verdicts || []).length - hold.length} · 보류 ${hold.length}${hold.length ? ` (${hold.map((v: Any) => v.name).join(", ")})` : ""}`, url: "./?v=ai", tag: "pilot-am" }).catch(() => 0);
+        } else {
+          const sug = (r.tuning || []).filter((t: Any) => t.suggest).length;
+          await notify(admin, owner, "meetings", { title: "📝 오늘 복기", body: `${sm.title || "복기를 마쳤어요"}${sug ? `\n전략 튜닝 제안 ${sug}건` : ""}`, url: "./?v=ai", tag: "pilot-pm" }).catch(() => 0);
+        }
         return json({ ok: true, id: r.id });
       }
       return json(await runBot(false));
-    } catch (e) { console.error(e); return json({ error: String(e) }, 500); }
+    } catch (e) {
+      console.error(e);
+      const owner: string | null = (await kvGet("owner").catch(() => null))?.id || null;
+      if (owner && !cb.job) await errOnce(owner, String((e as Error).message || e)).catch(() => {});
+      return json({ error: String(e) }, 500);
+    }
   }
   let b: Any = {};
   try { b = await req.json(); } catch { /* 빈 몸 */ }
@@ -277,6 +307,10 @@ Deno.serve(async req => {
       try { return json({ ...base, balance: await kisBalance() }); } catch (e) { return json({ ...base, error: String((e as Error).message || e) }); }
     }
     if (owner !== user.id) return json({ error: "이 계정은 봇 주인이 아니에요" }, 403);
+    if (op === "push_test") {
+      const n = await notify(admin, user.id, "test", { title: "🔔 Pilot 알림 시험", body: "앱을 닫아 둬도 주문·회의 알림이 이렇게 와요", url: "./?v=set", tag: "pilot-test" });
+      return json({ sent: n });
+    }
     if (op === "ai") {
       const kind = b.kind === "evening" ? "evening" : "morning";
       const { count } = await admin.from("pilot_ai").select("id", { count: "exact", head: true }).eq("user_id", user.id).eq("day", seoul().day).eq("manual", true);

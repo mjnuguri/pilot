@@ -104,3 +104,21 @@ create policy "own ai read" on public.pilot_ai for select to authenticated using
 revoke all on public.pilot_ai from anon;
 grant select on public.pilot_ai to authenticated;
 grant select, insert, update, delete on public.pilot_ai to service_role;
+
+-- ---------- 알림 (웹 푸시) ----------
+create table if not exists public.pilot_push_subs (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  endpoint text not null unique,
+  p256dh text not null,
+  auth text not null,
+  prefs jsonb not null default '{}'::jsonb,   -- { orders, fails, meetings, errors } false면 끔
+  created_at timestamptz not null default now(),
+  last_ok timestamptz
+);
+alter table public.pilot_push_subs enable row level security;
+drop policy if exists "own push" on public.pilot_push_subs;
+create policy "own push" on public.pilot_push_subs for all to authenticated using (auth.uid() = user_id) with check (auth.uid() = user_id);
+revoke all on public.pilot_push_subs from anon;
+grant select, insert, update, delete on public.pilot_push_subs to authenticated;
+grant select, insert, update, delete on public.pilot_push_subs to service_role;

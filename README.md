@@ -40,6 +40,13 @@ Money·Pulse와 같은 Supabase 계정으로 로그인해요. 종목 추천이�
 - 표 `pilot_ai`, pg_cron `pilot-ai-am`(`40 23 * * 0-4` UTC) · `pilot-ai-pm`(`40 6 * * 1-5` UTC)
 - 시험: 비밀 헤더로 `{ job: "ai_test", kind, rules }`를 보내면 저장하지 않고 회의 결과만 돌려줘요
 
+## 알림 (웹 푸시, `supabase/functions/kis-bot/push.ts`)
+- 설정 → 📳 알림 켜기 (기기마다 따로). 아이폰은 iOS 16.4 이상, Safari → 공유 → '홈 화면에 추가'한 앱에서만
+- 종류별로 끄고 켜요: 자동 주문(손절·익절 포함) · 주문 실패 · AI 회의(08:40 결론·15:40 복기) · 봇 오류(하루 한 번)
+- 알림을 누르면 관련 화면(홈·주문·AI 부서)으로 열려요
+- 표 `pilot_push_subs`(본인 행만), VAPID 키는 Inkday·신선체크와 공용(`VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`)
+- 시험: 앱의 '시험 알림 보내기', 서버 쪽은 비밀 헤더로 `{ job: "push_probe", sub }`
+
 ## 서버
 - 표: `supabase/pilot.sql` — `pilot_settings`·`pilot_rules`·`pilot_orders`·`pilot_equity`(본인 행만, RLS), `pilot_kv`(서버 전용: 증권사 토큰·주인 계정·마지막 실행) **적용됨**
 - Edge Function `kis-bot`: 한국투자증권 **모의투자 서버(openapivts)만** 접속. 실전 주소는 코드에 없어요

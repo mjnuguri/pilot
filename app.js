@@ -30,8 +30,10 @@ const S = {
   st: null, set: null, rules: [], orders: [], equity: [], dry: null, busy: {},
   bt: LS.get("pl:bt", { code: "005930", name: "삼성전자", mkt: "KS", strategy: "ma", params: defaults("ma"), range: "3y", sl: 5, tp: 0 }),
   btRes: null, btBars: null, btCmp: null, pick: null, q: "", ord: { code: "", name: "", side: "buy", qty: 1, type: "market", price: "" }, quote: null,
-  ruleNew: null, ai: [], aiSel: null,
+  ruleNew: null, ai: [], aiSel: null, push: { on: false, prefs: {} },
 };
+// 알림에서 열 때 ?v=ai 처럼 화면을 정해요
+{ const v = new URLSearchParams(location.search).get("v"); if (v && ["home", "rules", "ai", "bt", "orders", "set"].includes(v)) { S.view = v; history.replaceState(null, "", location.pathname); } }
 
 // ---------- 서버 ----------
 async function jwt() { const { data } = await sb.auth.getSession(); return data.session?.access_token || ""; }
@@ -61,6 +63,7 @@ async function loadAll() {
     sb.from("pilot_ai").select("*").order("at", { ascending: false }).limit(20),
   ]);
   S.ai = ai.data || [];
+  await loadPush();
   S.st = st; S.set = set.data || null; S.rules = rules.data || []; S.orders = orders.data || []; S.equity = eq.data || [];
   render();
 }
@@ -356,7 +359,7 @@ function ordersHtml() {
 // 설정
 function setHtml() {
   const s = S.set || {};
-  return `<div class="card"><h2>봇 규칙</h2><div class="grid2">
+  return `${pushHtml()}<div class="card"><h2>봇 규칙</h2><div class="grid2">
       <label class="fld"><span>1회 매수 금액 (원)</span><input type="number" inputmode="numeric" id="s-budget" value="${s.budget ?? 1000000}" min="10000" step="10000"></label>
       <label class="fld"><span>최대 보유 종목 수</span><input type="number" inputmode="numeric" id="s-maxpos" value="${s.max_positions ?? 5}" min="1" max="30"></label>
       <label class="fld"><span>하루 최대 자동 주문</span><input type="number" inputmode="numeric" id="s-maxord" value="${s.max_orders ?? 10}" min="1" max="100"></label>
@@ -367,6 +370,64 @@ function setHtml() {
     <div class="card"><h2>계정</h2><p>${esc(S.user?.email || "")}</p><button class="btn ghost" data-act="logout">로그아웃</button></div>
     <p class="fine">Pilot은 개인 연구용 도구예요. 종목 추천이나 투자 조언을 하지 않고, 백테스트·모의 결과는 실제 수익을 보장하지 않아요.</p>`;
 }
+
+// ---------- 알림 (웹 푸시) ----------
+const VAPID_PUB = "BNPzJQvyLIXhNSgXdgIXIO0ikxrmkNyQ8J6PI_kW4MDafpnfcq5pFqYE6g53VbsQED4siqOXeWdXE0Ya9jo1-KY";
+const isIOS = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+const standalone = () => matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+const pushOK = () => "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+const b64u = s => { const p = "=".repeat((4 - s.length % 4) % 4), b = atob((s + p).replace(/-/g, "+").replace(/_/g, "/")); return Uint8Array.from([...b].map(c => c.charCodeAt(0))); };
+const PUSH_KINDS = [["orders", "자동 주문", "봇이 사고팔 때 (손절·익절 포함)"], ["fails", "주문 실패", "증권사가 주문을 거절했을 때"], ["meetings", "AI 회의", "08:40 아침 회의 결론 · 15:40 복기"], ["errors", "봇 오류", "증권사 연결 오류 등 (하루 한 번)"]];
+async function pushSub() { if (!pushOK()) return null; const reg = await navigator.serviceWorker.getRegistration(); return reg ? reg.pushManager.getSubscription() : null; }
+async function saveSub(sub, prefs) {
+  const j = sub.toJSON();
+  const { error } = await sb.from("pilot_push_subs").upsert({ user_id: S.user.id, endpoint: sub.endpoint, p256dh: j.keys.p256dh, auth: j.keys.auth, prefs }, { onConflict: "endpoint" });
+  if (error) throw error;
+}
+async function loadPush() {
+  if (!S.user || !pushOK()) return;
+  try {
+    const sub = await pushSub(); if (!sub) { S.push = { on: false, prefs: {} }; return; }
+    const { data } = await sb.from("pilot_push_subs").select("prefs").eq("endpoint", sub.endpoint).maybeSingle();
+    const prefs = data?.prefs || {};
+    if (!data) await saveSub(sub, prefs);
+    S.push = { on: true, prefs };
+  } catch (e) { /* 조용히 */ }
+}
+async function enablePush() {
+  if (!pushOK()) return toast(isIOS() && !standalone() ? "아이폰은 Safari → 공유 → '홈 화면에 추가'한 앱에서 켤 수 있어요" : "이 브라우저는 앱 밖 알림을 지원하지 않아요");
+  if (isIOS() && !standalone()) return toast("홈 화면에 추가한 Pilot 앱에서 켜 주세요");
+  const perm = await Notification.requestPermission();
+  if (perm !== "granted") return toast("알림이 꺼져 있어요 · 설정 → 알림 → Pilot에서 허용해 주세요");
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64u(VAPID_PUB) });
+    await saveSub(sub, S.push.prefs || {});
+    S.push.on = true; toast("🔔 앱을 닫아도 알림이 와요"); render();
+  } catch (e) { toast("알림을 켜지 못했어요: " + (e.message || e)); }
+}
+async function disablePush() {
+  try { const sub = await pushSub(); if (sub) { await sb.from("pilot_push_subs").delete().eq("endpoint", sub.endpoint); await sub.unsubscribe(); } } catch (e) { /* 무시 */ }
+  S.push = { on: false, prefs: {} }; toast("이 기기 알림을 껐어요"); render();
+}
+async function setPushPref(k) {
+  const prefs = { ...S.push.prefs, [k]: S.push.prefs[k] === false };
+  const sub = await pushSub(); if (!sub) return;
+  const { error } = await sb.from("pilot_push_subs").update({ prefs }).eq("endpoint", sub.endpoint);
+  if (error) return toast(error.message);
+  S.push.prefs = prefs; render();
+}
+function pushHtml() {
+  const on = S.push.on;
+  const why = !pushOK() ? (isIOS() ? "아이폰은 Safari → 공유 → '홈 화면에 추가'한 앱에서만 받을 수 있어요" : "이 브라우저는 앱 밖 알림을 지원하지 않아요") : isIOS() && !standalone() ? "아이폰은 홈 화면에 추가한 앱에서만 받을 수 있어요 (iOS 16.4 이상)" : on ? "이 기기로 알림이 와요. 기기마다 따로 켜요" : "꺼져 있어요";
+  return `<div class="card"><div class="bot-top"><div><h2>📳 알림</h2><p class="muted">${why}</p></div>
+      <button class="switch ${on ? "on" : ""}" data-act="push" role="switch" aria-checked="${on}" ${S.st?.owner === true ? "" : "disabled"}><i></i></button></div>
+    ${on ? `<div class="plist">${PUSH_KINDS.map(([k, l, d]) => `<label class="toggle sm"><span><b>${l}</b><small>${d}</small></span><button class="switch sm ${S.push.prefs[k] === false ? "" : "on"}" data-push-pref="${k}" role="switch" aria-checked="${S.push.prefs[k] !== false}"><i></i></button></label>`).join("")}</div>
+      <div class="btns"><button class="btn sm" data-act="push-test">시험 알림 보내기</button></div>` : ""}
+    ${S.st?.owner === true ? "" : `<p class="muted">홈에서 봇 주인 등록을 먼저 해 주세요.</p>`}</div>`;
+}
+if ("serviceWorker" in navigator) navigator.serviceWorker.addEventListener("message", e => { const v = e.data?.view; if (e.data?.type === "open" && v) { setView(v); if (S.user) loadAll(); } });
 
 // ---------- 동작 ----------
 function setView(v) { S.view = v; S.pick = null; LS.set("pl:view", v); render(); scrollTo(0, 0); }
@@ -400,6 +461,7 @@ document.addEventListener("click", async e => {
   if (d.ruleStrat) { S.ruleNew.strategy = d.ruleStrat; S.ruleNew.params = defaults(d.ruleStrat); return render(); }
   if (d.side) { S.ord.side = d.side; return render(); }
   if (d.aiSel) { S.aiSel = d.aiSel; return render(); }
+  if (d.pushPref) return setPushPref(d.pushPref);
   if (d.aiRun) {
     S.busy.ai = d.aiRun; render();
     try { const r = await bot("ai", { kind: d.aiRun }); if (r.id) { S.ai.unshift(r); S.aiSel = r.id; } toast(d.aiRun === "morning" ? "아침 회의를 마쳤어요" : "복기를 마쳤어요"); } catch (err) { toast(err.message); }
@@ -428,6 +490,8 @@ document.addEventListener("click", async e => {
       if (on && !confirm("자동매매 봇을 켤까요?\n장중 5분마다 규칙대로 모의계좌에 시장가 주문을 내요.")) return;
       if (await saveSet({ bot_on: on })) { toast(on ? "봇을 켰어요" : "봇을 껐어요"); render(); } return;
     }
+    case "push": return S.push.on ? disablePush() : enablePush();
+    case "push-test": try { const r = await bot("push_test"); toast(r.sent ? "시험 알림을 보냈어요 · 곧 도착해요" : "보낼 기기가 없어요. 알림을 다시 켜 주세요"); } catch (err) { toast(err.message); } return;
     case "ai-gate": { const on = !S.set.ai_gate; if (await saveSet({ ai_gate: on })) toast(on ? "위원회 '보류'를 봇이 따라요" : "위원회 판단과 상관없이 규칙대로 사요"); return render(); }
     case "dry": S.busy.dry = true; render(); try { S.dry = await bot("run", { dry: true }); if (S.dry.skipped) toast(S.dry.skipped); } catch (e) { toast(e.message); } S.busy.dry = false; return render();
     case "rule-new": S.ruleNew = { code: "", name: "", mkt: "", strategy: "ma", params: defaults("ma") }; return render();
